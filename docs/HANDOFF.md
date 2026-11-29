@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.91.1): S1d: DSpark on 1017 under budget 0 accepts 2.85-2.89 tokens a round at depth 4
+>
+> Section 18.290, `docs/D2-BUDGET0-RECORD.md` S1d. Hamed: "Yes, run S1d". One guarded process (16 GiB, budget 0, 314 s), four 512-token prompts, 128 target tokens, 512 drafted blocks an arm. Tokens a round at verified depth 1-5: greedy 1.78 / 2.30 / 2.63 / 2.85 / 3.00; temperature 0.6 1.76 / 2.30 / 2.65 / 2.89 / 3.05. P5 held, P6 beaten, kill rule (under 2.0) not fired; confidence separates hits from misses (+2.06 against -0.57). Priced 1.61-1.69x at m 10.5 and depth 3-4, before the host. **Next (LIGHT):** the verify forward (layer-major driver on the rows kernels), then S1e. **Needs Hamed:** S1e's go when it is built.
+
 > ## Start here (2026-11-29, 0.91.0): MLX multi-row allowed (Hamed); verify glue rows kernels; a verified row ~10.5 ms
 >
 > Section 18.289, `docs/D2-BUDGET0-RECORD.md` S1b part 3. Hamed: "Use MLX multi-row" (routed experts, wo_a). Built `hc_pre_norm_rows`, `rms_norm_rows`, `hc_post_rows`, `route_topk_rows` (16 cases bit-identical with the head and mixes). Streamed: glue +0.06-0.07 ms a verified row; routed experts via multi-row qmm +6.4 / 5.4 / 4.3 ms at overlap 0 / 0.25 / 0.5. `m` ~7.8-13.1 ms (central ~10.5): D2 ~1.45-1.69x at p 0.72 before the host's graph cost. **Next:** S1d (acceptance, MODEL ~45-60 min) as the cheapest go/no-go, then the verify forward and S1e. **Needs Hamed:** a go for S1d when memory allows (~45 GiB available for a 16 GiB arm).
@@ -9674,6 +9678,22 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.290 S1d: DSpark acceptance on 1017 under budget 0 (0.91.1) — 2026-11-29
+
+**Goal.** Hamed: "Yes, run S1d" (0.91.0's closing question): the cheapest go/no-go for D2, acceptance of the checkpoint's own DSpark draft on 1017 as `serve.sh` runs it.
+
+**Instrument.** `benchmarks/dspark_acceptance.py` gains `--decode-miss-budget` and `--target-temperatures`. A sampled ground truth (the server's `sample_logits`, top_p 1.0, a seed per prompt) gives speculative sampling's acceptance for a deterministic draft: the draft token d is accepted with probability p_T(d), which is the probability the sampled token equals d, and after a match the contexts coincide.
+
+**Run.** `guarded_run.sh --budget-gib 16` (settle passed at 58.3 GiB; peak wired 43.2 GiB; swap flat at 736 MB; 314 s); 1017, internal bank, MLX 0.32.4, miss budget 0, the draft's experts 2-bit at load; prompts A-D of `trace_routing.prompt_sources` at 512 tokens, 128 target tokens each; greedy, then 0.6.
+
+**Measured.** Per-depth acceptance greedy 77.5 / 56.7 / 39.1 / 28.2 / 21.6 %, at 0.6 76.2 / 57.7 / 43.1 / 32.2 / 24.2 %. Tokens a round at verified depth 1-5: greedy 1.78 / 2.30 / 2.63 / 2.85 / 3.00, 0.6 1.76 / 2.30 / 2.65 / 2.89 / 3.05. The engineering-document prompt is weakest (k1 71 %, k5 9 %). Confidence: accepted +2.06 / rejected -0.57 (greedy), +2.20 / -0.30 (0.6). Raw `benchmarks/results/s1d/dspark_acceptance_1017_b0.json`.
+
+**Scored.** P5 held (2.85 in 2.3-3.0). P6 missed high (2.89 against 1.9-2.7: sampling at 0.6 did not lower acceptance). Kill rule not fired. LEDGER DS1017-DSPARK-ACCEPT.
+
+**Reading.** With B 89.8 ms and a 20-25 ms draft block (unmeasured on 1017), the measured acceptance prices D2 at 1.61-1.69x for m 10.5 (1.53-1.58x at 13.1, 1.71-1.82x at 7.8); depth 3-4 is best at every m. What is still unmeasured: the host's graph cost of a K-row verify, the draft block's time on 1017, the rows' expert overlap (all S1e), and budget 0's drops under block decoding (P7).
+
+**Shipped.** Instrument options only. **Next (LIGHT):** the verify forward: a layer-major driver over K rows on the rows kernels (`sparse_attn_rows_metal`, `fp8_gemv_rows_metal`, `decode_rows_metal`, MLX multi-row qmm and wo_a) with per-row RoPE, FP8 activation quantization, compressor, indexer and Engram, calling `spec_rollback.record_row`. **Then (MODEL):** S1e. **Needs Hamed:** S1e's go when the driver is built.
 
 ### 18.289 MLX multi-row allowed; rows kernels for the verify's glue (0.91.0) — 2026-11-29
 

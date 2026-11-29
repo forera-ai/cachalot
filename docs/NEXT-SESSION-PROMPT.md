@@ -1,11 +1,12 @@
-# Next-session prompt — **v335**, written 2026-11-29
+# Next-session prompt — **v336**, written 2026-11-29
 
 **This is the file to paste.** `docs/NEXT-SESSION-PROMPT.md` is always current; superseded ones live in
 `docs/next-session-prompts/`.
 
 | version | written | produced by | what changed |
 |---|---|---|---|
-| **v335** | 2026-11-29 | Hamed: "Use MLX multi-row" | **0.91.0: MLX multi-row allowed for the verify's routed experts and wo_a (Hamed). Rows kernels for hc_pre_norm, rms_norm, hc_post, router: bit-identical, +0.06-0.07 ms a verified row. Experts via multi-row qmm +4.2-6.7 ms a row by overlap. `m` ~10.5 ms (7.8-13.1): D2 ~1.45-1.69x at p 0.72 before the host.** §18.289 |
+| **v336** | 2026-11-29 | Hamed: "Yes, run S1d" | **0.91.1: DSpark on 1017 under budget 0: 2.85 tokens a round at depth 4 greedy, 2.89 at 0.6 (P5 held, P6 beaten, kill rule not fired); priced 1.61-1.69x at m 10.5 before the host. `dspark_acceptance.py` gains `--decode-miss-budget`, `--target-temperatures`.** §18.290 |
+| v335 | 2026-11-29 | Hamed: "Use MLX multi-row" | **0.91.0: MLX multi-row allowed for the verify's routed experts and wo_a (Hamed). Rows kernels for hc_pre_norm, rms_norm, hc_post, router: bit-identical, +0.06-0.07 ms a verified row. Experts via multi-row qmm +4.2-6.7 ms a row by overlap. `m` ~10.5 ms (7.8-13.1): D2 ~1.45-1.69x at p 0.72 before the host.** §18.289 |
 | v334 | 2026-11-29 | Hamed: "Yes, go ahead" | **0.90.0: S1b part 2. MLX multi-row qmm and wo_a matmul are not row-exact; rows kernels for the head and hc mixes are (8 cases). Streamed: a verified row ~15-17 ms today, ~12-14 with rows glue; routed experts 5.5-7.2 the largest term; D2 ~1.37-1.55x at p 0.72 before the host's graph cost.** §18.288 |
 | v333 | 2026-11-29 | Hamed: "Run F1 test now", then "check the memory" | **0.89.0: F1 on 1017 (20 GiB, exact, ABBA x3): bit-identical in ids and logits, not faster (on - off +0.5 to +5.3 ms); 0.88.0's gain was cached weights; closed, knob off. Streamed re-price: the verify's attention projections +1.5-1.7 ms a verified row. New rule: price bandwidth-bound kernels with distinct weight copies.** §18.287 |
 | v332 | 2026-11-29 | Hamed: "Yes, start S1b" | **0.88.0: S1b part 1. A row-exact R-row FP8 GEMV (fp16 activations exact for E4M3; 49 cases bit-identical); a layer's attention projections at R 5 cost 0.39-0.41 ms against 1.15-1.20 for five one-row passes (+1.9-2.4 ms a verified row). At one row it is 13-32 % faster than the shipped GEMV (-2.5 ms a token, synthetic): lever F1. Design fork for Hamed: MLX multi-row kernels (wo_a, experts) are not row-exact.** §18.286 |
@@ -296,6 +297,10 @@
 | v47 | 2026-09-25 | Hamed asked for the v44-v46 levers planned, built, measured and documented | **0.18.0: GLM prefill 60 to 90 tok/s, bit-identical (a store path that never evicts, plus the next layer read early), GLM's missing MLX buffer-cache cap added, GLM disk snapshots (a restart reuses the system block). DeepSeek: an `iostat` trace shows prefill is not read-bound on either drive; the lookahead A/B drowned in a 124-to-200 s drift across back-to-back prefills.** §17.1, §15.13 |
 | v46 | 2026-09-25 | Hamed asked for GLM-5.3-Flash on Cachalot | 0.17.0: GLM through `serve-glm.sh` / `chat-glm.sh`. §17 |
 | v45 | 2026-09-24 | same as v47, one day earlier | 0.16.0: disk snapshot store by last use; lookahead and local compression closed. §15.12 |
+
+## First jobs (v336): build the verify forward, then S1e
+
+Read HANDOFF 18.290, 18.289, `docs/D2-BUDGET0-RECORD.md` (sections 2-4), `src/cachalot/model/text_decode_runtime.py` (`_decode_token_impl` and the `_decode_*` layer helpers), `dspark_draft.py`, `spec_rollback.py`, and the rows modules (`sparse_attn_rows_metal`, `fp8_gemv_rows_metal`, `decode_rows_metal`). **New in 0.91.1:** acceptance is measured (2.85-2.89 tokens a round at depth 4); D2 prices at 1.61-1.69x before the host. **First (LIGHT):** the verify forward, a layer-major K-row driver beside `_decode_token_impl` (shipped path untouched): per layer, all K rows through the rows kernels, MLX multi-row for the routed experts (the union of the rows' experts, one call per expert with its rows) and wo_a, per-row RoPE, FP8 activation quantization, compressor, indexer and Engram; one expert-store sync a layer for all rows; `spec_rollback.take_checkpoint`/`record_row` around it. Unit-test what can run without the model (shapes, the per-row shared-state switching on the stand-in of `tests/test_spec_rollback.py`). **Then (MODEL, Hamed's go):** S1e, the verify in-process at K 1-5, short and 25k context, budget 0: `m`, the fixed part, the host share, a routing trace for overlap and drops (P3, P4, P7), and the real-runtime rollback check (P9). **Rules kept:** v335's.
 
 ## First jobs (v335): S1d acceptance, then the verify forward
 

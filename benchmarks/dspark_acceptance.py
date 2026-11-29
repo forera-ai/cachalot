@@ -24,6 +24,15 @@ the first mismatch -- which is the speed-up ceiling per main forward.
 Greedy is the right setting for the ceiling: any sampling temperature can only
 lower agreement between two different distributions.
 
+`--target-temperatures 0,0.6` also scores the draft against a continuation the
+main model *samples* at that temperature (the server's `sample_logits`, fixed
+seed per prompt). For a deterministic draft this is exactly speculative
+sampling's acceptance: the draft token d is accepted with probability p_T(d),
+which is the probability that the sampled token equals d, and after a match the
+two contexts are the same, so the accepted-prefix length has the same
+distribution. `--decode-miss-budget 0` runs the main model as `serve.sh` does
+(non-resident experts dropped); the default is the exact path. HANDOFF 18.290 (S1d).
+
     cd /Users/hamedprooshani/Projects/deepseek-v41-mac && benchmarks/guarded_run.sh \
       --budget-gib 16 --max-seconds 3600 --tag dspark -- env \
       CACHALOT_MODEL_PATH=/Volumes/X10Pro/Flash4-1/DeepSeek-V4.1-Flash \
@@ -39,10 +48,12 @@ import sys
 from pathlib import Path
 from time import perf_counter
 
+import mlx.core as mx
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import MODEL_PATH, RESULTS_DIR  # noqa: E402
 from cachalot.model.dspark_draft import BLOCK_SIZE, DSparkDraft  # noqa: E402
-from cachalot.model.generation import load_official_encoding  # noqa: E402
+from cachalot.model.generation import load_official_encoding, sample_logits  # noqa: E402
 from cachalot.model.text_decode_runtime import TextDecodeRuntime  # noqa: E402
 from quant_affine import quantize_2bit  # noqa: E402
 from trace_routing import build_prompt, prompt_sources  # noqa: E402
@@ -59,8 +70,15 @@ def main() -> None:
                          "quantizes them once at load, which removes the per-matmul "
                          "FP4 repack and shrinks what stays resident")
     ap.add_argument("--draft-expert-group", type=int, default=128)
+    ap.add_argument("--decode-miss-budget", default="off",
+                    help="'off' (exact) or an integer: at most this many non-resident experts read a layer, as serve.sh's 0")
+    ap.add_argument("--target-temperatures", default="0",
+                    help="comma list; 0 = greedy ground truth, T > 0 = sampled at T (speculative-sampling acceptance)")
+    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    temperatures = [float(t) for t in args.target_temperatures.split(",")]
 
     sources = prompt_sources()[: max(1, args.prompts)]
 
@@ -87,184 +105,202 @@ def main() -> None:
             verbose=True,
         )
         print(f"draft head loaded in {perf_counter() - t0:.1f} s", flush=True)
+        if args.decode_miss_budget != "off":
+            rt.expert_store.decode_miss_budget = max(0, int(args.decode_miss_budget))
+        print(f"decode miss budget: {rt.expert_store.decode_miss_budget}", flush=True)
+        payloads = {}
+        for temperature in temperatures:
+            payloads[str(temperature)] = run_arm(rt, enc, draft, sources, args, temperature)
+        out_path = Path(args.out) if args.out else RESULTS_DIR / "dspark_acceptance.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps({"args": vars(args), "by_temperature": payloads}, indent=2))
+        print(f"wrote {out_path}")
 
-        matches = [0] * BLOCK_SIZE
-        trials = [0] * BLOCK_SIZE
-        accepted_lengths: list[int] = []
-        # Per block: the confidence the head gave each drafted position, and
-        # whether that position matched. This is what a confidence-scheduled
-        # verifier would decide on, and it costs nothing to record.
-        blocks: list[dict] = []
-        confidence_accepted: list[float] = []
-        confidence_rejected: list[float] = []
-        per_prompt = []
 
-        for label, text in sources:
-            rt.capture_main_hidden = True
-            rt.reset()
-            ids = build_prompt(rt, enc, text, args.prompt_tokens)
-            rt.reset()
+def run_arm(rt, enc, draft, sources, args, temperature: float) -> dict:
+    print(f"\n=== target temperature {temperature} ===", flush=True)
 
-            result = rt.prefill_tokens(ids)
-            prompt_hidden = result.main_hidden
-            n_prompt = len(ids)
-            token = int(result.logits.argmax().item())
+    matches = [0] * BLOCK_SIZE
+    trials = [0] * BLOCK_SIZE
+    accepted_lengths: list[int] = []
+    # Per block: the confidence the head gave each drafted position, and
+    # whether that position matched. This is what a confidence-scheduled
+    # verifier would decide on, and it costs nothing to record.
+    blocks: list[dict] = []
+    confidence_accepted: list[float] = []
+    confidence_rejected: list[float] = []
+    per_prompt = []
 
-            # Ground truth: the main model's own greedy continuation, and the
-            # target-layer hidden state at every position that produced it.
-            hidden_by_position = {n_prompt - 1: prompt_hidden[-1]}
-            produced = [token]  # produced[i] is the token at position n_prompt + i
-            for _ in range(args.decode_tokens):
-                step = rt.decode_token(token)
-                hidden_by_position[step.position] = step.main_hidden
-                token = int(step.logits.argmax().item())
-                produced.append(token)
+    for p_index, (label, text) in enumerate(sources):
+        mx.random.seed(args.seed + p_index)
+        rt.capture_main_hidden = True
+        rt.reset()
+        ids = build_prompt(rt, enc, text, args.prompt_tokens)
+        rt.reset()
 
-            print(
-                f"[{label}] decoded {len(produced)} tokens: "
-                f"{rt.tokenizer.decode(produced[:24])!r}...",
-                flush=True,
+        result = rt.prefill_tokens(ids)
+        prompt_hidden = result.main_hidden
+        n_prompt = len(ids)
+        def pick(logits):
+            if temperature <= 0:
+                return int(logits.argmax().item())
+            return int(sample_logits(logits.reshape(-1), temperature=temperature, top_p=args.top_p))
+
+        token = pick(result.logits)
+
+        # Ground truth: the main model's own greedy continuation, and the
+        # target-layer hidden state at every position that produced it.
+        hidden_by_position = {n_prompt - 1: prompt_hidden[-1]}
+        produced = [token]  # produced[i] is the token at position n_prompt + i
+        for _ in range(args.decode_tokens):
+            step = rt.decode_token(token)
+            hidden_by_position[step.position] = step.main_hidden
+            token = pick(step.logits)
+            produced.append(token)
+
+        print(
+            f"[{label}] decoded {len(produced)} tokens: "
+            f"{rt.tokenizer.decode(produced[:24])!r}...",
+            flush=True,
+        )
+
+        # Replay through the draft head, in position order, so its window
+        # cache fills exactly as an integrated runtime's would.
+        draft.reset()
+        draft.observe(prompt_hidden, 0)
+
+        prompt_matches = [0] * BLOCK_SIZE
+        prompt_trials = [0] * BLOCK_SIZE
+        for i in range(len(produced)):
+            start_pos = n_prompt - 1 + i
+            hidden = hidden_by_position.get(start_pos)
+            if hidden is None:
+                break
+            anchor = produced[i]
+            # Actual tokens at the drafted positions, if they were decoded.
+            truth = produced[i + 1 : i + 1 + BLOCK_SIZE]
+            if not truth:
+                break
+
+            out = draft.draft(
+                hidden,
+                anchor,
+                start_pos,
+                temperature=args.draft_temperature,
             )
+            confidence = out.confidence.tolist()
 
-            # Replay through the draft head, in position order, so its window
-            # cache fills exactly as an integrated runtime's would.
-            draft.reset()
-            draft.observe(prompt_hidden, 0)
-
-            prompt_matches = [0] * BLOCK_SIZE
-            prompt_trials = [0] * BLOCK_SIZE
-            for i in range(len(produced)):
-                start_pos = n_prompt - 1 + i
-                hidden = hidden_by_position.get(start_pos)
-                if hidden is None:
-                    break
-                anchor = produced[i]
-                # Actual tokens at the drafted positions, if they were decoded.
-                truth = produced[i + 1 : i + 1 + BLOCK_SIZE]
-                if not truth:
-                    break
-
-                out = draft.draft(
-                    hidden,
-                    anchor,
-                    start_pos,
-                    temperature=args.draft_temperature,
+            hits: list[bool] = []
+            run = True
+            for k, actual in enumerate(truth):
+                hit = out.tokens[k] == actual
+                hits.append(hit)
+                prompt_trials[k] += 1
+                trials[k] += 1
+                if hit:
+                    prompt_matches[k] += 1
+                    matches[k] += 1
+                (confidence_accepted if hit else confidence_rejected).append(
+                    float(confidence[k])
                 )
-                confidence = out.confidence.tolist()
-
-                hits: list[bool] = []
-                run = True
-                for k, actual in enumerate(truth):
-                    hit = out.tokens[k] == actual
-                    hits.append(hit)
-                    prompt_trials[k] += 1
-                    trials[k] += 1
-                    if hit:
-                        prompt_matches[k] += 1
-                        matches[k] += 1
-                    (confidence_accepted if hit else confidence_rejected).append(
-                        float(confidence[k])
-                    )
-                    if run and not hit:
-                        run = False
-                        accepted_lengths.append(k)
-                if run:
-                    accepted_lengths.append(len(truth))
-                blocks.append(
-                    {
-                        "prompt": label,
-                        "confidence": [float(c) for c in confidence[: len(truth)]],
-                        "hits": hits,
-                    }
-                )
-
-            per_prompt.append(
+                if run and not hit:
+                    run = False
+                    accepted_lengths.append(k)
+            if run:
+                accepted_lengths.append(len(truth))
+            blocks.append(
                 {
                     "prompt": label,
-                    "acceptance": [
-                        m / t if t else None
-                        for m, t in zip(prompt_matches, prompt_trials, strict=True)
-                    ],
+                    "confidence": [float(c) for c in confidence[: len(truth)]],
+                    "hits": hits,
                 }
             )
-            print(
-                f"[{label}] acceptance "
-                + "  ".join(
-                    f"k{k + 1} {m / t:.1%}" if t else f"k{k + 1} -"
-                    for k, (m, t) in enumerate(zip(prompt_matches, prompt_trials, strict=True))
-                ),
-                flush=True,
-            )
-            rt.capture_main_hidden = False
 
-        mean_accepted = (
-            sum(accepted_lengths) / len(accepted_lengths) if accepted_lengths else 0.0
+        per_prompt.append(
+            {
+                "prompt": label,
+                "acceptance": [
+                    m / t if t else None
+                    for m, t in zip(prompt_matches, prompt_trials, strict=True)
+                ],
+            }
         )
-        print("\n| depth | drafted | accepted | rate |")
-        print("|---:|---:|---:|---:|")
-        for k, (m, t) in enumerate(zip(matches, trials, strict=True)):
-            rate = f"{m / t:.1%}" if t else "-"
-            print(f"| {k + 1} | {t} | {m} | {rate} |")
-
         print(
-            f"\nmean accepted draft length {mean_accepted:.2f} of {BLOCK_SIZE}"
-            f"  ->  {1 + mean_accepted:.2f} tokens per main forward"
+            f"[{label}] acceptance "
+            + "  ".join(
+                f"k{k + 1} {m / t:.1%}" if t else f"k{k + 1} -"
+                for k, (m, t) in enumerate(zip(prompt_matches, prompt_trials, strict=True))
+            ),
+            flush=True,
         )
+        rt.capture_main_hidden = False
 
-        # Verifying fewer positions costs fewer expert reads, so the depth that
-        # pays is not necessarily the deepest one. E[L_d] is what a verifier
-        # limited to d drafted positions would accept per main forward.
-        histogram = [accepted_lengths.count(k) for k in range(BLOCK_SIZE + 1)]
-        expected_by_depth = []
-        for depth in range(1, BLOCK_SIZE + 1):
-            value = (
-                sum(min(length, depth) for length in accepted_lengths)
-                / len(accepted_lengths)
-                if accepted_lengths
-                else 0.0
-            )
-            expected_by_depth.append(value)
-        print("\n| verified depth | tokens per main forward |")
-        print("|---:|---:|")
-        for depth, value in enumerate(expected_by_depth, 1):
-            print(f"| {depth} | {1 + value:.3f} |")
-        print(f"accepted-length histogram (0..{BLOCK_SIZE}): {histogram}")
-        if confidence_accepted and confidence_rejected:
-            acc = sum(confidence_accepted) / len(confidence_accepted)
-            rej = sum(confidence_rejected) / len(confidence_rejected)
-            print(
-                f"confidence: accepted mean {acc:.3f} ({len(confidence_accepted)}), "
-                f"rejected mean {rej:.3f} ({len(confidence_rejected)})"
-            )
+    mean_accepted = (
+        sum(accepted_lengths) / len(accepted_lengths) if accepted_lengths else 0.0
+    )
+    print("\n| depth | drafted | accepted | rate |")
+    print("|---:|---:|---:|---:|")
+    for k, (m, t) in enumerate(zip(matches, trials, strict=True)):
+        rate = f"{m / t:.1%}" if t else "-"
+        print(f"| {k + 1} | {t} | {m} | {rate} |")
+
+    print(
+        f"\nmean accepted draft length {mean_accepted:.2f} of {BLOCK_SIZE}"
+        f"  ->  {1 + mean_accepted:.2f} tokens per main forward"
+    )
+
+    # Verifying fewer positions costs fewer expert reads, so the depth that
+    # pays is not necessarily the deepest one. E[L_d] is what a verifier
+    # limited to d drafted positions would accept per main forward.
+    histogram = [accepted_lengths.count(k) for k in range(BLOCK_SIZE + 1)]
+    expected_by_depth = []
+    for depth in range(1, BLOCK_SIZE + 1):
+        value = (
+            sum(min(length, depth) for length in accepted_lengths)
+            / len(accepted_lengths)
+            if accepted_lengths
+            else 0.0
+        )
+        expected_by_depth.append(value)
+    print("\n| verified depth | tokens per main forward |")
+    print("|---:|---:|")
+    for depth, value in enumerate(expected_by_depth, 1):
+        print(f"| {depth} | {1 + value:.3f} |")
+    print(f"accepted-length histogram (0..{BLOCK_SIZE}): {histogram}")
+    if confidence_accepted and confidence_rejected:
+        acc = sum(confidence_accepted) / len(confidence_accepted)
+        rej = sum(confidence_rejected) / len(confidence_rejected)
         print(
-            f"draft experts touched: {draft.resident_expert_bytes() / 2**30:.2f} GiB "
-            f"of {3 * 128 * 18_800_640 / 2**30:.2f} GiB"
+            f"confidence: accepted mean {acc:.3f} ({len(confidence_accepted)}), "
+            f"rejected mean {rej:.3f} ({len(confidence_rejected)})"
         )
+    print(
+        f"draft experts touched: {draft.resident_expert_bytes() / 2**30:.2f} GiB "
+        f"of {3 * 128 * 18_800_640 / 2**30:.2f} GiB"
+    )
 
-        payload = {
-            "args": vars(args),
-            "depth_trials": trials,
-            "depth_matches": matches,
-            "mean_accepted": mean_accepted,
-            "tokens_per_forward": 1 + mean_accepted,
-            "accepted_length_histogram": histogram,
-            "tokens_per_forward_by_depth": [1 + v for v in expected_by_depth],
-            "confidence_accepted_mean": (
-                sum(confidence_accepted) / len(confidence_accepted)
-                if confidence_accepted
-                else None
-            ),
-            "confidence_rejected_mean": (
-                sum(confidence_rejected) / len(confidence_rejected)
-                if confidence_rejected
-                else None
-            ),
-            "per_prompt": per_prompt,
-            "blocks": blocks,
-        }
-        out_path = Path(args.out) if args.out else RESULTS_DIR / "dspark_acceptance.json"
-        out_path.write_text(json.dumps(payload, indent=2))
-        print(f"wrote {out_path}")
+    payload = {
+        "temperature": temperature,
+        "depth_trials": trials,
+        "depth_matches": matches,
+        "mean_accepted": mean_accepted,
+        "tokens_per_forward": 1 + mean_accepted,
+        "accepted_length_histogram": histogram,
+        "tokens_per_forward_by_depth": [1 + v for v in expected_by_depth],
+        "confidence_accepted_mean": (
+            sum(confidence_accepted) / len(confidence_accepted)
+            if confidence_accepted
+            else None
+        ),
+        "confidence_rejected_mean": (
+            sum(confidence_rejected) / len(confidence_rejected)
+            if confidence_rejected
+            else None
+        ),
+        "per_prompt": per_prompt,
+        "blocks": blocks,
+    }
+    return payload
 
 
 if __name__ == "__main__":

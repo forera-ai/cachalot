@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.91.1 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.91.1)" and section 18.290; `docs/D2-BUDGET0-RECORD.md` S1d. Measurement and instrument options; no runtime code or default changed.
+
+### Added
+- `benchmarks/dspark_acceptance.py`: `--decode-miss-budget` (run the main model as `serve.sh` does) and `--target-temperatures` (score the draft against a continuation sampled with the server's sampler; for a deterministic draft this is speculative sampling's acceptance), results per temperature.
+
+### Measured, not shipped
+- DSpark on the 1017 checkpoint under budget 0 (four 512-token prompts, 512 drafted blocks an arm): 2.85 tokens a round at verified depth 4 greedy and 2.89 at temperature 0.6 (2.63 / 2.65 at depth 3, 3.00 / 3.05 at depth 5). The kill rule (under 2.0) did not fire; with the verify priced at ~10.5 ms a row this is about 1.61-1.69x at depth 3-4, before the host's graph cost.
+
 ## 0.91.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.91.0)" and section 18.289; `docs/D2-BUDGET0-RECORD.md` S1b part 3. New kernels in an existing module, not wired; no default or numerics changed.

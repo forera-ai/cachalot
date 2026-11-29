@@ -239,6 +239,41 @@ hc mixes 0.05-0.1 + glue 0.06-0.07 + routed experts 4.2-6.7 + compressor, indexe
 **~1.45-1.69x** (section 2's table, m 8-12), before the host's graph cost. Remaining unknowns for the record: overlap f and the
 host (S1e), acceptance (S1d).
 
+### S1d, 2026-11-29 (0.91.1): DSpark acceptance on 1017 under budget 0
+
+**Method.** `benchmarks/dspark_acceptance.py` with two new options: `--decode-miss-budget 0` (the main model drops non-resident
+experts, as `serve.sh` does) and `--target-temperatures 0,0.6` (the ground truth is the main model's own continuation, greedy
+or sampled by the server's `sample_logits` at 0.6, top_p 1.0, seed per prompt). For a deterministic draft, matching a sampled
+target has the same accepted-length distribution as speculative sampling (accept d with probability p_T(d)). One guarded
+process (`--budget-gib 16`, peak wired 43.2 GiB, swap flat at 736 MB, 314 s), 1017 and its internal bank, MLX 0.32.4; the
+draft's experts quantized to 2-bit at load (as in 9.20); four prompts of 512 tokens (code review, model-card summary, code
+explanation, an engineering document; non-thinking chat), 128 target tokens each, 512 drafted blocks an arm.
+Raw: `benchmarks/results/s1d/dspark_acceptance_1017_b0.json` (gitignored), log `benchmarks/results/guarded/s1d_20261129-170827.out`.
+
+**Result (measured).** Per-depth acceptance, greedy: 77.5 / 56.7 / 39.1 / 28.2 / 21.6 %; at 0.6: 76.2 / 57.7 / 43.1 / 32.2 / 24.2 %.
+Tokens a round by verified depth d (K = d + 1 rows):
+
+| d | greedy | T 0.6 |
+|---:|---:|---:|
+| 1 | 1.78 | 1.76 |
+| 2 | 2.30 | 2.30 |
+| 3 | 2.63 | 2.65 |
+| 4 | **2.85** | **2.89** |
+| 5 | 3.00 | 3.05 |
+
+By prompt (greedy, k1 / k5): code review 79.7 / 25.0 %, summary 75.0 / 29.8 %, code explanation 84.4 / 22.6 %, engineering
+document 71.1 / 8.9 % (the weakest; its depth-5 acceptance is a third of the others'). Accepted-length histogram (0-5),
+greedy: 115, 128, 100, 57, 37, 75. The draft's confidence separates hits from misses (mean +2.06 against -0.57 greedy,
++2.20 against -0.30 at 0.6), so a confidence-scheduled width (DSpark's design) has signal to work with. Draft experts touched:
+1.98-2.17 of 6.72 GiB.
+
+**Scored.** P5 (width 4, greedy, 2.3-3.0) **held**: 2.85. P6 (width 4 at 0.6, 1.9-2.7) **missed high**: 2.89; sampling at 0.6 did
+not lower acceptance on these prompts (within noise of greedy). Kill rule (under 2.0) not fired.
+
+**Price with the measured acceptance (derived; B 89.8 ms a budget-0 token, draft 20-25 ms a block unmeasured on 1017):**
+`B / ((B + m d + draft) / T(d))` with T(d) from the greedy column: at m 10.5 (central) **1.61-1.69x at d 3-4**; at m 13.1
+1.53-1.58x; at m 7.8 1.71-1.82x. Best depth 3-4 (K 4-5 rows) at every m. Still before the host's graph cost (S1e).
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.
