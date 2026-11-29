@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.87.0): S1c built: verify rollback leaves continuations bit-identical to plain decode
+>
+> Section 18.285, `docs/D2-BUDGET0-RECORD.md` S1c. Hamed: "Yes, start S1c". `cachalot.model.spec_rollback` restores the window rings from a pre-verify snapshot and the in-place compressor buffers from a copy after the last accepted row, keeps references for the functional caches and shared state, truncates the lists, and leaves the in-place indexer K caches (every read is bounded by compress_len). On a stand-in runtime built from the real state classes and `compressor_forward`, a rejection at every index of K = 1-8 rows at four chunk starts gives continuations bit-identical to plain decode for a full ring turn (24 cases, P9 held); controls catch a missing ring or compressor restore. ~0.9 ms a round. Not wired. **Next (LIGHT):** S1b, the row-exact verify forward. **Needs Hamed:** unchanged (S1d, S1e; S1e also runs the end-to-end rollback check on the real runtime).
+
 > ## Start here (2026-11-29, 0.86.0): S1a built: the multi-row in-place decode attention kernel is bit-identical row by row
 >
 > Section 18.284, `docs/D2-BUDGET0-RECORD.md` section 4. Hamed: "Yes, start S1a". `cachalot.model.sparse_attn_rows_metal.sparse_attention_decode_rows` attends for 1-8 consecutive positions in one launch, reading the ring, a pre-write snapshot of slots a later row overwrites, and the compressed KV in place. 29 cases, every row bit-identical to the shipped one-row kernel (P1 held). +0.031-0.032 ms a layer per extra row at 2k-64k, ~1.3 ms a verified row over 40 layers (P2 at the edge of its interval, far under the falsifier); one row in place 0.049 ms against the shipped 0.046 / 0.067 / 0.118 ms at 2k / 25k / 64k. Synthetic tensors, no model load, not wired. **Next (LIGHT):** S1c rollback with an injected-rejection test, then S1b. **Needs Hamed:** unchanged (S1d, S1e).
@@ -9654,6 +9658,20 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.285 S1c: rollback after a speculative verify, exact on a stand-in runtime (0.87.0) — 2026-11-29
+
+**Goal.** Hamed: "Yes, start S1c" (0.86.0's closing question): restore the decode state after a verify so that the next step sees what plain decode of the accepted tokens would have left (prediction P9).
+
+**What decode changes (read from source first).** Window rings and compressed caches: functional replacement. Compressor `kv_state`/`score_state` (layers 2, 8, 14): in place at slot pos % 2, pooled at odd positions. Indexer K caches: in place at (pos + 1) // ratio - 1. Every reader of a compressed or index-K cache is bounded by compress_len = (pos + 1) // ratio. Shared published state: rewritten by the source layers before consumers in each token. Engram history, tokens, position: one step a token. The existing `snapshot()`/`restore()` copies every compressed and indexer cache (tens of MB at 25k), too heavy for every round.
+
+**Built.** `src/cachalot/model/spec_rollback.py`: `take_checkpoint(rt, K)` (ring snapshots of the K slots, a copy of the compressor buffers, references), `record_row(rt, ckpt)` after each verified row, `rollback(rt, ckpt, accepted)`, `restore_ring`. Restores are fresh copies, so two rollbacks from one checkpoint stay exact. The expert store is not rolled back (exact outputs do not depend on residency; under budget 0 it is P7).
+
+**Measured.** `tests/test_spec_rollback.py`, 24 cases on a stand-in runtime (the real `CompressorState`, `IndexerState`, `SharedAttentionRuntime`, `compressor_forward` at ratio 2 and 1; a decode step that changes and reads every piece by the real rules): chunk starts 130, 131, 200, 255; K = 1, 2, 4, 5, 8; a wrong token at every index and none; continuation bit-identical to plain decode for 140 positions; plus a verify at position 40 and two rounds in one sequence. Controls: without the ring restore, or with the rejected rows' compressor slots kept, a continuation breaks. Cost at the real sizes: checkpoint + records 0.40-0.41 ms, rollback 0.45-0.51 ms, each with its own evaluation.
+
+**Reading.** P9 held on the stand-in. Two restores are required (ring, compressor) and one tempting copy is not (the indexer K caches, by the read bound). The real-runtime check (K real decode steps, a rejection, rollback, logits identical to plain exact decode) goes with S1e.
+
+**Shipped.** The module and its tests; nothing calls them. No default, knob or numerics changed. **Next:** S1b. **Needs Hamed:** S1d and S1e when the machine can take them.
 
 ### 18.284 S1a: a multi-row in-place sparse-attention kernel, bit-identical row by row (0.86.0) — 2026-11-29
 

@@ -187,6 +187,8 @@ interleaving (after S1, same verify machinery), Tideway/PDScope/SeqMoE (nothing 
 
 **Progress.** S1a done in 0.86.0: the kernel is bit-identical row by row and costs ~0.032 ms a layer per extra row (~1.3 ms a verified row over 40 layers); `docs/D2-BUDGET0-RECORD.md` section 4.
 
+S1c done in 0.87.0: rollback after a verify, bit-identical continuation against plain decode on a stand-in runtime at every rejection index (24 cases), ~0.9 ms a round.
+
 **Order while the machine is busy:** S1a, S1c, S1b, then the S2 code read; the MODEL steps wait for Hamed's go with an
 estimate, in the order S1d, S1e, S2's profile.
 

@@ -77,6 +77,44 @@ the machine was in use for Hamed's other development (GPU timings are therefore 
 **Next:** S1c (ring and compressed-state rollback with an injected-rejection test), then S1b (a row-exact verify forward
 and its synthetic timing).
 
+### S1c, 2026-11-29 (0.87.0): rollback after a verify
+
+`src/cachalot/model/spec_rollback.py` (`take_checkpoint`, `record_row`, `rollback`, `restore_ring`), not wired; tests
+`tests/test_spec_rollback.py`.
+
+**What decode changes, read from the source before building** (`TextDecodeRuntime._decode_token_impl`, the per-layer
+blocks, `compressor_mlx`, `indexer_mlx`): window rings and compressed caches are replaced functionally; the compressor's
+`kv_state`/`score_state` (layers 2, 8, 14) are written **in place** at slot pos % 2 and pooled at odd positions; the indexer
+K caches are written **in place** at (pos + 1) // ratio - 1; every reader of a compressed or index-K cache is bounded by
+compress_len = (pos + 1) // ratio (`indexer_decode_base`, `indexer_decode_candidate_consumer`, the three attention decode
+functions); the shared published state is rewritten by source layers before consumers read it; the Engram history,
+`tokens` and `position` grow by one a token.
+
+**The contract built.** Ring slots of the rejected rows are written back from a pre-verify snapshot (required: a rejected row
+overwrites a slot still inside the next query's window); the compressor buffers come back from a copy taken after the last
+accepted row (required: a rejected even position overwrites slot 0, which the next odd accepted position pools with);
+compressed caches and shared state come back as references after the last accepted row; the indexer K caches are left as
+they are (by the read bound, a rejected row's index-K row is rewritten before any read; copying them would cost MBs a
+round); lists are truncated. The expert store is not rolled back (residency never changes exact outputs; under budget 0 it
+is P7's question).
+
+* **P9 held (measured).** A stand-in runtime with the real `CompressorState`, `IndexerState`, `SharedAttentionRuntime` and
+  `compressor_forward` (ratio 2 and ratio 1), and a decode step that changes them by the real rules and reads every one of
+  them. For chunk starts 130, 131, 200 and 255 (both parities, past the 128 window) and K = 1, 2, 4, 5, 8, a wrong token
+  injected at every index 0..K-1 (and none): after `rollback` every continuation output for the next 140 positions (a full
+  ring turn) is bit-identical to plain sequential decode. Also a verify before the window fills (position 40) and two rounds in
+  one sequence. 24 cases. Controls: skipping the ring restore, or leaving the rejected rows' compressor slots in place,
+  breaks at least one continuation, so the test sees both defects.
+* **Cost (measured, synthetic state at the real sizes: 43 rings of 128 x 512 bf16, three compressors):** checkpoint plus K
+  row records 0.40-0.41 ms, a rollback 0.45-0.51 ms, each timed with its own `mx.eval`; ~0.9 ms a round at most, inside P4's
+  +0 to +8 ms fixed part (in a real loop the evaluations fold into the verify's).
+* **Caveat.** The stand-in follows the real mutation rules but is not the real runtime; the end-to-end check (K real decode
+  steps on 1017, a rejection, rollback, continuation logits bit-identical to plain exact decode) belongs to S1e, where the
+  model is loaded anyway.
+
+**Next:** S1b, a row-exact verify forward (each layer's rows through today's one-row kernels except the bit-identical
+multi-row attention) and its synthetic timing; it must leave the state in the form `record_row` expects after each row.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.

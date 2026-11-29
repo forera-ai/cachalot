@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.87.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.87.0)" and section 18.285; `docs/D2-BUDGET0-RECORD.md` S1c. A new module, not wired into any decode path; no default or numerics changed.
+
+### Added
+- `cachalot.model.spec_rollback`: rollback of DeepSeek's decode state after a speculative verify. Rejected rows' window-ring slots are written back from a pre-verify snapshot, the in-place compressor buffers come back from a copy after the last accepted row, compressed caches and shared state by reference, the in-place indexer K caches are left (every read is bounded by compress_len, so a rejected row is rewritten before it is read), token, Engram and position lists truncated.
+- `tests/test_spec_rollback.py`: 24 cases on a stand-in runtime built from the real state classes and `compressor_forward`. A wrong token at every index of K = 1-8 rows, at four chunk starts past the window: every continuation is bit-identical to plain decode for a full ring turn. Two controls show that a missing ring or compressor restore is caught.
+
+### Measured, not shipped
+- Checkpoint plus row records 0.40-0.41 ms and a rollback 0.45-0.51 ms a round at the real state sizes, each with its own evaluation.
+
 ## 0.86.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.86.0)" and section 18.284; `docs/D2-BUDGET0-RECORD.md` section 4 (S1a). A new kernel module, not wired into any decode path; no default or numerics changed.
