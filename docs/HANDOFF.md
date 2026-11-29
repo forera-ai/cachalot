@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.94.0): the verify forward runs every layer multi-row; S1e is next
+>
+> Section 18.293, `docs/D2-BUDGET0-RECORD.md`. Hamed: "Source layers first". Source (compressor, indexer and cache write per row inside), index-only source, sliding layers and the head now run all rows in one call beside the reuse layers; `row_exact` is bit-identical to the shipped one-row blocks including the state after each row (53 + 24 cases). Synthetic per extra row a layer: reuse 0.23-0.35, source 0.63-0.76, index-only 0.64-0.90, sliding 0.23-0.28 ms; assembled ~12.5-18 ms a verified row with host time, so D2 ~1.37-1.60x at d 3-4 (draft 20-25 ms assumed). **Next:** S1e (MODEL, needs Hamed's go and an estimate): the verify on 1017 at K 1-5, short and 25k context, budget 0, `multi_row=False` as reference. **Needs Hamed:** S1e's go.
+
 > ## Start here (2026-11-29, 0.93.0): the verify forward, version 2: the 30 reuse layers verify all rows in one call
 >
 > Section 18.292, `docs/D2-BUDGET0-RECORD.md`. Hamed: "Yes, build V2". `verify_rows_blocks.compressed_reuse_block_rows` / `moe_rows_forward` (rows kernels, RoPE rows, MLX multi-row wo_a and shared experts, one router launch and one store request a layer under budget 0/None), wired as `verify_rows(..., multi_row=True)` for the reuse layers; `row_exact=True` is bit-identical to the shipped block at DeepSeek's shapes (31 + 23 cases). Synthetic price: an extra row 0.23-0.35 ms a reuse layer against 1.18-1.28 for a one-row block (~7-10.6 ms a verified row over 30 layers, high expert overlap). Store: `same_layer_same_walk` keeps one walk during a verify; one prediction-expiry case remains in the ten row-by-row layers (P7). **Next:** S1e (MODEL, needs Hamed's go and an estimate) with `multi_row=False` as the logits reference, or first the source and index-source layers multi-row (LIGHT). **Needs Hamed:** that choice.
@@ -9686,6 +9690,18 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.293 The verify forward, version 2: every layer multi-row (0.94.0) — 2026-11-29
+
+**Goal.** Hamed: "Source layers first" (0.93.0's question: S1e or the remaining layers).
+
+**Built.** The reuse block became one skeleton (`verify_rows_blocks._block_rows`) with a per-kind middle step: `compressed_source_block_rows` (the compressor, `indexer_decode_base` or layer 20's `indexer_decode_candidate_source`, and the compressed-cache write, once per row in row order as the shipped block calls them; it returns each row's cache, shared tuple and compressor copies), `compressed_index_source_block_rows` (the candidate-consumer indexer once per row; it has its own `.item()` sync), `sliding_window_block_rows` (layers 0 and 1). Runtime wrappers `_decode_source_rows`, `_decode_index_source_rows`, `_decode_sliding_rows`, and `_final_logits_rows` (the BF16 head once for all rows). `verify_rows(multi_row=True)` dispatches every layer by kind, applies Engram per row before stacking (layers 1 and 14), and takes each row's shared state and the rollback captures from the source rows. The window KV round trip now uses `fp8_roundtrip_fused`, as the shipped blocks do.
+
+**Measured.** `tests/test_verify_rows_blocks.py` (53) at DeepSeek's shapes from synthetic mid-sequence state: `row_exact` bit-identical to the shipped one-row source (ratio 2 at layers 8 and 14, ratio 1 at layer 20 with candidates, odd starts with a half-filled compressor), index-only source and layer 0/1 blocks run in sequence. That covers outputs, pre-mix and routes, plus the compressed cache after each row, top-k, candidates, indexer K and compressor state. The four wrappers and the rows head (fast and chunked paths) are bit-identical too. `tests/test_verify_forward.py` (24): all four kinds through stand-in hooks, rollback at every accepted count; a control that reports the last row's capture for every row breaks rollback. Full suite 1,481 passed. Synthetic per extra row a layer (`micro_verify_rows_v2.py --kind`, clean windows): reuse 0.23-0.35, source 0.63-0.76, index-only 0.64-0.90, sliding 0.23-0.28 ms (one-row blocks 1.18-1.94).
+
+**Derived.** Assembled over 40 layers and the head: ~12.5-18 ms a verified row with the host's graph building included (the parts-only price was 7.8-13.1). D2 at that m, draft 20-25 ms: 1.37-1.60x at d 3-4 (1.29-1.37x if lower expert overlap brought m to 21). The source and index-only layers are dearer per row because their compressor and indexer stay per row; batching the indexer scoring is the next lever there if S1e shows it matters.
+
+**Shipped.** Modules, wrappers, benchmark kinds and tests; nothing in the server calls the verify. No default or decode numerics changed. **Next:** S1e (MODEL, Hamed's go, estimate first). **Needs Hamed:** that go.
 
 ### 18.292 The verify forward, version 2: the reuse layers multi-row (0.93.0) — 2026-11-29
 

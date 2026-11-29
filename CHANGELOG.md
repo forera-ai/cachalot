@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.94.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.94.0)" and section 18.293; `docs/D2-BUDGET0-RECORD.md` (the verify forward, version 2, all layers). Not wired into the server; no default or decode numerics changed.
+
+### Added
+- `verify_rows_blocks.compressed_source_block_rows` (sources 2, 8, 14, 20: the trunk and MoE multi-row; the compressor, the indexer and the compressed-cache write once per row in row order, returning each row's cache, shared state and compressor copies for rollback), `compressed_index_source_block_rows` (24, 28, 32, 36: the candidate-consumer indexer once per row) and `sliding_window_block_rows` (layers 0 and 1), all on one skeleton (`_block_rows`) with the reuse block.
+- `TextDecodeRuntime._decode_source_rows`, `_decode_index_source_rows`, `_decode_sliding_rows` and `_final_logits_rows` (each row's final norm, the BF16 head read once for all rows through `bf16_gemv_f32_rows`).
+- `verify_forward.verify_rows(multi_row=True)` now runs all 40 layers and the head multi-row; Engram (layers 1, 14) is applied per row before stacking; a runtime missing one kind's hook runs that kind row by row.
+- `benchmarks/micro_verify_rows_v2.py --kind reuse|source|index_source|sliding`.
+- Tests: `tests/test_verify_rows_blocks.py` 53 (source at ratios 2 and 1 with layer 20's candidates, index-only source, sliding layers 0 and 1, the four runtime wrappers, the rows head; every `row_exact` case bit-identical to the shipped one-row blocks run in sequence, including compressed caches after each row, top-k, candidates, indexer K and compressor state); `tests/test_verify_forward.py` 24 (every layer kind through the stand-in hooks; a control reporting the last row's capture for every row breaks rollback).
+
+### Changed
+- The verify's attention uses `fp8_roundtrip_fused` for the window KV, the function the shipped blocks use (bit-identical to the MLX round trip it replaced in the tests).
+- With every layer multi-row, the store sees one request a layer for all rows; the prediction-expiry case left open in 0.93.0 applies only to version 1 and the per-row miss-budget path.
 ## 0.93.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.93.0)" and section 18.292; `docs/D2-BUDGET0-RECORD.md` (the verify forward, version 2). Not wired into the server; no default or decode numerics changed.

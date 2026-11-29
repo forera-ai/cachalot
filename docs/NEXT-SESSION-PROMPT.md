@@ -1,11 +1,12 @@
-# Next-session prompt — **v338**, written 2026-11-29
+# Next-session prompt — **v339**, written 2026-11-29
 
 **This is the file to paste.** `docs/NEXT-SESSION-PROMPT.md` is always current; superseded ones live in
 `docs/next-session-prompts/`.
 
 | version | written | produced by | what changed |
 |---|---|---|---|
-| **v338** | 2026-11-29 | Hamed: "Yes, build V2" | **0.93.0: verify forward version 2: the 30 reuse layers run all rows in one call (`verify_rows_blocks`, `verify_rows(..., multi_row=True)`); `row_exact` bit-identical to the shipped block at DeepSeek's shapes (31 + 23 cases); an extra row 0.23-0.35 ms a reuse layer against 1.18-1.28 (synthetic). Store `same_layer_same_walk` holds one walk during a verify; one P7 expiry case open in the row-by-row layers.** §18.292 |
+| **v339** | 2026-11-29 | Hamed: "Source layers first" | **0.94.0: the verify runs every layer and the head multi-row (source: compressor, indexer and cache write per row inside; index-only source; sliding 0/1); `row_exact` bit-identical to the shipped one-row blocks including per-row state (53 + 24 cases). Synthetic assembled ~12.5-18 ms a verified row with host time; D2 ~1.37-1.60x at d 3-4.** §18.293 |
+| v338 | 2026-11-29 | Hamed: "Yes, build V2" | **0.93.0: verify forward version 2: the 30 reuse layers run all rows in one call (`verify_rows_blocks`, `verify_rows(..., multi_row=True)`); `row_exact` bit-identical to the shipped block at DeepSeek's shapes (31 + 23 cases); an extra row 0.23-0.35 ms a reuse layer against 1.18-1.28 (synthetic). Store `same_layer_same_walk` holds one walk during a verify; one P7 expiry case open in the row-by-row layers.** §18.292 |
 | v337 | 2026-11-29 | Hamed: "Yes, build it" | **0.92.0: verify forward version 1 (`verify_forward.verify_rows`): layer-major K rows on the shipped one-row helpers with per-row shared state, Engram prefetch and rollback capture; bit-identical to the shipped `_decode_token_impl` on a stand-in (11 cases); not faster by design. Version 2 designed. Correction: 40 layers, not 43.** §18.291 |
 | v336 | 2026-11-29 | Hamed: "Yes, run S1d" | **0.91.1: DSpark on 1017 under budget 0: 2.85 tokens a round at depth 4 greedy, 2.89 at 0.6 (P5 held, P6 beaten, kill rule not fired); priced 1.61-1.69x at m 10.5 before the host. `dspark_acceptance.py` gains `--decode-miss-budget`, `--target-temperatures`.** §18.290 |
 | v335 | 2026-11-29 | Hamed: "Use MLX multi-row" | **0.91.0: MLX multi-row allowed for the verify's routed experts and wo_a (Hamed). Rows kernels for hc_pre_norm, rms_norm, hc_post, router: bit-identical, +0.06-0.07 ms a verified row. Experts via multi-row qmm +4.2-6.7 ms a row by overlap. `m` ~10.5 ms (7.8-13.1): D2 ~1.45-1.69x at p 0.72 before the host.** §18.289 |
@@ -299,6 +300,10 @@
 | v47 | 2026-09-25 | Hamed asked for the v44-v46 levers planned, built, measured and documented | **0.18.0: GLM prefill 60 to 90 tok/s, bit-identical (a store path that never evicts, plus the next layer read early), GLM's missing MLX buffer-cache cap added, GLM disk snapshots (a restart reuses the system block). DeepSeek: an `iostat` trace shows prefill is not read-bound on either drive; the lookahead A/B drowned in a 124-to-200 s drift across back-to-back prefills.** §17.1, §15.13 |
 | v46 | 2026-09-25 | Hamed asked for GLM-5.3-Flash on Cachalot | 0.17.0: GLM through `serve-glm.sh` / `chat-glm.sh`. §17 |
 | v45 | 2026-09-24 | same as v47, one day earlier | 0.16.0: disk snapshot store by last use; lookahead and local compression closed. §15.12 |
+
+## First jobs (v339): S1e, the verify on the real model (needs Hamed's go)
+
+Read HANDOFF 18.293, `docs/D2-BUDGET0-RECORD.md` (sections 2-4: predictions P1-P9, versions 1 and 2), `verify_forward.py`, `verify_rows_blocks.py`, `spec_rollback.py`, `benchmarks/dspark_acceptance.py`, MEASUREMENT rules. **New in 0.94.0:** every layer and the head run multi-row; synthetic m ~12.5-18 ms a verified row. **First:** write the S1e instrument (LIGHT): load 1017 under budget 0 in one guarded process, prefill a short and a ~25k prompt, then per K 1-5 time `verify_rows` (default and `row_exact`) against K `decode_token` calls with one-process ABBA, and compare logits with `multi_row=False`. Record the store's skipped experts against sequential (P7), check rollback continuation on the real runtime (P9), and take a routing trace for the rows' expert overlap. Give Hamed the estimate (memory: budget + 29 GiB available; minutes) and wait for his go before running. **Rules kept:** v338's.
 
 ## First jobs (v338): S1e or the remaining layers multi-row (Hamed's choice)
 

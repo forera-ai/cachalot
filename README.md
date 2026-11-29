@@ -306,6 +306,8 @@ The same configuration as a benchmark, with a colder working set than a conversa
 token (5.90 tok/s)** at an 83.5 % hit rate, reading 627 MiB per token, drive busy 55 % of decode,
 reproducible to ±0.3 %.
 
+**0.94.0 (2026-11-29): the verify forward, all layers multi-row.** Source, index-only source and sliding layers and the head join the reuse layers; `row_exact` stays bit-identical to the shipped blocks. Synthetic assembled cost ~12.5-18 ms a verified row with host time included, D2 ~1.37-1.60x before the real model's expert overlap (HANDOFF 18.293).
+
 **0.93.0 (2026-11-29): the verify forward, version 2.** The 30 reuse layers verify all rows in one call: an extra row costs ~0.23-0.35 ms a layer against ~1.2 ms for a one-row block (synthetic, real shapes); its row-exact mode is bit-identical to the shipped block (HANDOFF 18.292).
 
 **0.92.0 (2026-11-29): the verify forward, version 1.** A layer-major K-row verify that is bit-identical to sequential decode on a stand-in runtime (logits, state, and rollback); the multi-row version 2 is designed (HANDOFF 18.291).

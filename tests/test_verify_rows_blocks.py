@@ -293,3 +293,271 @@ def test_runtime_wrapper_matches_decode_reuse(weights) -> None:
     for r in range(rows):
         assert np.array_equal(_bits(y[r]), _bits(ref[r]))
     assert np.array_equal(_bits(new_ring), _bits(ref_rt.windows[layer]))
+
+
+# ---- source and index-source layers ---------------------------------------------------------------------------------
+from cachalot.model.block_compressed_index_source import compressed_index_source_block_decode  # noqa: E402
+from cachalot.model.block_compressed_source import compressed_source_block_decode  # noqa: E402
+from cachalot.model.compressor_mlx import CompressorState  # noqa: E402
+from cachalot.model.indexer_mlx import IndexerState  # noqa: E402
+from cachalot.model.verify_rows_blocks import (  # noqa: E402
+    compressed_index_source_block_rows,
+    compressed_source_block_rows,
+)
+
+IDX_HEADS, IDX_D = 32, 128
+
+
+@pytest.fixture(scope="module")
+def source_weights():
+    mx.random.seed(17)
+    r = mx.random
+    iwq_b, iwq_b_s = _fp8(IDX_HEADS * IDX_D, Q_RANK, 11)
+    w = dict(
+        compressor_norm_weight=(1 + 0.1 * r.normal((HD,))).astype(mx.bfloat16),
+        compressor_wkv_weight=(r.normal((HD, H)) * 0.02).astype(mx.bfloat16),
+        compressor_wgate_weight=(r.normal((HD, H)) * 0.02).astype(mx.bfloat16),
+        indexer_weights_proj_weight=(r.normal((IDX_HEADS, H)) * 0.02).astype(mx.bfloat16),
+        indexer_wq_b_weight=iwq_b, indexer_wq_b_scales=iwq_b_s,
+        indexer_wk_weight=(r.normal((IDX_D, HD)) * 0.05).astype(mx.bfloat16),
+        indexer_k_norm_weight=(1 + 0.1 * r.normal((IDX_D,))).astype(mx.bfloat16),
+    )
+    mx.eval(*w.values())
+    return w
+
+
+def _layer_weights(weights, layer):
+    return {**weights, "expert_index": {(layer, e): types.SimpleNamespace(layer=layer, expert=e) for e in range(N_EXPERTS)}}
+
+
+def _source_state(start: int, ratio: int, seed: int):
+    """Mid-sequence state as `start` earlier tokens would leave it (synthetic values)."""
+    mx.random.seed(seed)
+    clen0 = start // ratio
+    n = (MAX_POS + ratio - 1) // ratio
+    cache = mx.concatenate([mx.random.normal((clen0, HD)), mx.zeros((n - clen0, HD))]).astype(mx.bfloat16)
+    ind = IndexerState.create(max_seq_len=MAX_POS, compress_ratio=ratio)
+    if clen0:
+        ind.k_cache[:clen0] = mx.random.normal((clen0, IDX_D)).astype(mx.bfloat16)
+    comp = None
+    if ratio > 1:
+        comp = CompressorState.create(max_batch_size=1, compress_ratio=ratio, head_dim=HD)
+        if start % ratio:
+            comp.kv_state[:1, 0] = mx.random.normal((1, HD))
+            comp.score_state[:1, 0] = mx.random.normal((1, HD))
+    cands0 = mx.random.uniform(shape=(MAX_POS,)) > 0.4
+    mx.eval(cache, ind.k_cache, cands0, *(() if comp is None else (comp.kv_state, comp.score_state)))
+    return cache, ind, comp, cands0
+
+
+SOURCE_CASES = [(8, 2, 0, 5), (8, 2, 1, 4), (8, 2, 127, 5), (14, 2, 301, 3), (8, 2, 1000, 8),
+                (20, 1, 0, 3), (20, 1, 300, 5), (20, 1, 999, 4)]
+
+
+@pytest.mark.parametrize("layer,ratio,start,rows", SOURCE_CASES)
+def test_source_rows_bit_identical(weights, source_weights, layer, ratio, start, rows) -> None:
+    w = _layer_weights(weights, layer)
+    x, pre, ring, _, _ = _inputs(start, rows, ratio, seed=start + rows + layer)
+    resident = {(layer, e) for e in range(N_EXPERTS) if e % 4 != 3}
+
+    cache, ind, comp, cands0 = _source_state(start, ratio, seed=start + 1)
+    sa = SharedAttentionRuntime()
+    sa.candidates = cands0
+    ref, ref_shared, ref_caches = [], [], []
+    rring, rcache = ring, cache
+    store = FakeStore(0, resident)
+    for r in range(rows):
+        y, p, rring, rcache, route, _ = compressed_source_block_decode(
+            layer, x[r], start_pos=start + r, pre_mix=pre[r], compress_ratio=ratio, window_cache=rring,
+            compressed_cache=rcache, compressor_state=comp, indexer_state=ind, shared_attn=sa,
+            index_topk=512, expert_store=store,
+            **{**w, **source_weights, "compressor_wgate_weight": None if ratio == 1 else source_weights["compressor_wgate_weight"]})
+        ref.append((y, p, route))
+        ref_shared.append((sa.compress_kv, sa.index_k, sa.topk_idxs, sa.candidates))
+        ref_caches.append(rcache)
+    mx.eval(*[a for t3 in ref for a in t3[:2]], rring, rcache, ind.k_cache)
+    ref_comp = None if comp is None else (np.array(comp.kv_state), np.array(comp.score_state))
+    ref_k = _bits(ind.k_cache)
+
+    cache, ind, comp, cands0 = _source_state(start, ratio, seed=start + 1)
+    store = FakeStore(0, resident)
+    y, p, new_ring, routes, out = compressed_source_block_rows(
+        layer, x, start_pos=start, pre_mix=pre, compress_ratio=ratio, window_cache=ring, compressed_cache=cache,
+        compressor_state=comp, indexer_state=ind, shared=[(None, None, None, cands0)] * rows, capture=True,
+        row_exact=True, expert_store=store,
+        **{**w, **source_weights, "compressor_wgate_weight": None if ratio == 1 else source_weights["compressor_wgate_weight"]})
+    mx.eval(y, p, new_ring, ind.k_cache)
+    for r in range(rows):
+        assert np.array_equal(_bits(y[r]), _bits(ref[r][0])), f"x row {r}"
+        assert np.array_equal(_bits(p[r]), _bits(ref[r][1])), f"ffn_pre row {r}"
+        assert routes[r].indices.tolist() == ref[r][2].indices.tolist()
+        row_cache, row_shared, copies = out[r]
+        assert np.array_equal(_bits(row_cache), _bits(ref_caches[r])), f"compressed cache after row {r}"
+        assert row_shared[0] is row_cache
+        assert row_shared[2].tolist() == ref_shared[r][2].tolist(), f"top-k row {r}"
+        if layer == 20:
+            assert np.array_equal(np.array(row_shared[3]), np.array(ref_shared[r][3])), f"candidates row {r}"
+        else:
+            assert row_shared[3] is cands0
+        assert (copies is None) == (comp is None)
+    assert np.array_equal(_bits(new_ring), _bits(rring))
+    assert np.array_equal(_bits(ind.k_cache), ref_k)
+    if comp is not None:
+        assert np.array_equal(np.array(comp.kv_state), ref_comp[0])
+        assert np.array_equal(np.array(comp.score_state), ref_comp[1])
+        assert np.array_equal(np.array(out[-1][2][0]), ref_comp[0])
+    assert store.calls == [6 * rows]
+
+
+@pytest.mark.parametrize("start,rows", [(0, 3), (300, 5), (1000, 8), (57, 1)])
+def test_index_source_rows_bit_identical(weights, source_weights, start, rows) -> None:
+    layer = 28
+    w = _layer_weights(weights, layer)
+    x, pre, ring, ckvs, topks = _inputs(start, rows, 1, seed=start + rows + 7)
+    rng = np.random.default_rng(start)
+    index_k = (mx.random.normal((MAX_POS, IDX_D))).astype(mx.bfloat16)
+    cands = [mx.array(rng.random(MAX_POS) > 0.3) for _ in range(rows)]
+    resident = {(layer, e) for e in range(N_EXPERTS) if e % 4 != 3}
+    iw = {k: source_weights[k] for k in ("indexer_weights_proj_weight", "indexer_wq_b_weight", "indexer_wq_b_scales")}
+    shared = [(ckvs[r], index_k, topks[r], cands[r]) for r in range(rows)]
+
+    ref, rring, store = [], ring, FakeStore(0, resident)
+    for r in range(rows):
+        sa = SharedAttentionRuntime()
+        sa.compress_kv, sa.index_k, sa.topk_idxs, sa.candidates = shared[r]
+        y, p, rring, route, _ = compressed_index_source_block_decode(
+            layer, x[r], start_pos=start + r, pre_mix=pre[r], compress_ratio=1, window_cache=rring, shared_attn=sa,
+            index_topk=512, expert_store=store, **w, **iw)
+        ref.append((y, p, route, sa.topk_idxs))
+    mx.eval(*[a for t4 in ref for a in t4[:2]], rring)
+
+    store = FakeStore(0, resident)
+    y, p, new_ring, routes, out = compressed_index_source_block_rows(
+        layer, x, start_pos=start, pre_mix=pre, compress_ratio=1, window_cache=ring, shared=shared, index_topk=512,
+        row_exact=True, expert_store=store, **w, **iw)
+    mx.eval(y, p, new_ring)
+    for r in range(rows):
+        assert np.array_equal(_bits(y[r]), _bits(ref[r][0])), f"x row {r}"
+        assert np.array_equal(_bits(p[r]), _bits(ref[r][1]))
+        assert routes[r].indices.tolist() == ref[r][2].indices.tolist()
+        assert out[r][2].tolist() == ref[r][3].tolist()
+        assert out[r][0] is ckvs[r] and out[r][1] is index_k and out[r][3] is cands[r]
+    assert np.array_equal(_bits(new_ring), _bits(rring))
+    assert store.calls == [6 * rows]
+
+
+@pytest.mark.parametrize("layer,start,rows", [(8, 301, 4), (20, 300, 3), (28, 300, 3)])
+def test_runtime_source_wrappers_match_one_row_helpers(weights, source_weights, layer, start, rows) -> None:
+    from cachalot.model import text_decode_runtime as tdr
+
+    index_only = layer in tdr.INDEX_ONLY_SOURCE_LAYERS
+    ratio = 1 if index_only else tdr.SOURCE_LAYERS[layer]
+    w = _layer_weights(weights, layer)
+    names = {
+        "attn.compressor.norm.weight": "compressor_norm_weight", "attn.compressor.wkv.weight": "compressor_wkv_weight",
+        "attn.compressor.wgate.weight": "compressor_wgate_weight",
+        "attn.indexer.weights_proj.weight": "indexer_weights_proj_weight",
+        "attn.indexer.wq_b.weight": "indexer_wq_b_weight", "attn.indexer.wq_b.scale": "indexer_wq_b_scales",
+        "attn.indexer.wk.weight": "indexer_wk_weight", "attn.indexer.k_norm.weight": "indexer_k_norm_weight",
+    }
+    x, pre, ring, ckvs, topks = _inputs(start, rows, ratio, seed=layer)
+    resident = {(layer, e) for e in range(N_EXPERTS) if e % 4 != 3}
+    index_k = mx.random.normal((MAX_POS, IDX_D)).astype(mx.bfloat16)
+    cands = mx.random.uniform(shape=(MAX_POS,)) > 0.3
+
+    def fake():
+        cache, ind, comp, cands0 = _source_state(start, ratio, seed=3)
+        rt = types.SimpleNamespace(windows={layer: ring}, compressed_caches={layer: cache}, indexer_states={layer: ind},
+                                   compressor_states={layer: comp} if comp is not None else {},
+                                   shared_attn=SharedAttentionRuntime())
+        store = FakeStore(0, resident)
+        rt._t = lambda layer_id, name: source_weights[names[name]]
+        rt._common_block_kwargs = lambda layer_id, compressed: {**w, "expert_store": store}
+        sa = rt.shared_attn
+        if index_only:
+            sa.compress_kv, sa.index_k, sa.topk_idxs, sa.candidates = ckvs[-1], index_k, topks[0], cands
+        else:
+            sa.candidates = cands0
+        return rt
+
+    ref_rt = fake()
+    shared0 = (ref_rt.shared_attn.compress_kv, ref_rt.shared_attn.index_k, ref_rt.shared_attn.topk_idxs,
+               ref_rt.shared_attn.candidates)
+    ref = []
+    for r in range(rows):
+        if index_only:
+            y, _, ref_rt.windows[layer], _, _ = tdr.TextDecodeRuntime._decode_index_source(ref_rt, layer, x[r], pre[r],
+                                                                                           start + r)
+        else:
+            y, _, ref_rt.windows[layer], ref_rt.compressed_caches[layer], _, _ = tdr.TextDecodeRuntime._decode_source(
+                ref_rt, layer, x[r], pre[r], start + r)
+        ref.append(y)
+    rt = fake()
+    if index_only:
+        y, *_ = tdr.TextDecodeRuntime._decode_index_source_rows(rt, layer, x, pre, start, [shared0] * rows,
+                                                                 row_exact=True)
+    else:
+        y, *_ = tdr.TextDecodeRuntime._decode_source_rows(rt, layer, x, pre, start, [shared0] * rows, row_exact=True)
+    mx.eval(y, *ref)
+    for r in range(rows):
+        assert np.array_equal(_bits(y[r]), _bits(ref[r])), f"row {r}"
+
+
+@pytest.mark.parametrize("layer,start,rows", [(0, 0, 4), (0, 126, 5), (1, 3, 2), (1, 1000, 8)])
+def test_sliding_rows_bit_identical(weights, layer, start, rows) -> None:
+    from cachalot.model import text_decode_runtime as tdr
+    from cachalot.model.block_layer0 import layer0_block_decode
+    from cachalot.model.block_sliding_window import sliding_window_block_decode
+    from cachalot.model.verify_rows_blocks import sliding_window_block_rows
+
+    w = _layer_weights(weights, layer)
+    x, pre, ring, _, _ = _inputs(start, rows, 2, seed=start + layer)
+    resident = {(layer, e) for e in range(N_EXPERTS) if e % 4 != 3}
+    ref, rring, store = [], ring, FakeStore(0, resident)
+    for r in range(rows):
+        if layer == 0:
+            y, p, rring, route = layer0_block_decode(x[r], start_pos=start + r, pre_mix=pre[r], window_cache=rring,
+                                                     expert_store=store, **w)
+        else:
+            y, p, rring, route = sliding_window_block_decode(layer, x[r], start_pos=start + r, pre_mix=pre[r],
+                                                             window_cache=rring, expert_store=store, **w)
+        ref.append((y, p, route))
+    store = FakeStore(0, resident)
+    y, p, new_ring, routes = sliding_window_block_rows(layer, x, start_pos=start, pre_mix=pre, window_cache=ring,
+                                                       row_exact=True, expert_store=store, **w)
+    mx.eval(y, p, new_ring, rring)
+    for r in range(rows):
+        assert np.array_equal(_bits(y[r]), _bits(ref[r][0])), f"x row {r}"
+        assert np.array_equal(_bits(p[r]), _bits(ref[r][1]))
+        assert routes[r].indices.tolist() == ref[r][2].indices.tolist()
+    assert np.array_equal(_bits(new_ring), _bits(rring))
+    assert store.calls == [6 * rows]
+
+    # the runtime wrapper passes the sliding-window weights
+    rt = types.SimpleNamespace(windows={layer: ring})
+    rt._common_block_kwargs = lambda layer_id, compressed: {**w, "expert_store": FakeStore(0, resident)}
+    y2, *_ = tdr.TextDecodeRuntime._decode_sliding_rows(rt, layer, x, pre, start, row_exact=True)
+    mx.eval(y2)
+    assert np.array_equal(_bits(y2), _bits(y))
+
+
+@pytest.mark.parametrize("rows", [1, 3, 8])
+def test_final_logits_rows_bit_identical(rows, monkeypatch) -> None:
+    from cachalot.model import text_decode_runtime as tdr
+    from cachalot.model.model_boundary_mlx import final_logits_decode
+
+    mx.random.seed(rows)
+    g = {"norm.weight": (1 + 0.1 * mx.random.normal((H,))).astype(mx.bfloat16),
+         "head.weight": (mx.random.normal((6144, H)) * 0.02).astype(mx.bfloat16)}
+    xs = [mx.random.normal((HC, H)).astype(mx.bfloat16) for _ in range(rows)]
+    mixes = [mx.softmax(mx.random.normal((HC,))).astype(mx.float32) for _ in range(rows)]
+    rt = types.SimpleNamespace(_global=lambda name: g[name], head_chunk_size=4096)
+    for slow in (False, True):
+        monkeypatch.setenv("CACHALOT_BF16_HEAD", "0" if slow else "1")
+        hid, lg = tdr.TextDecodeRuntime._final_logits_rows(rt, xs, mixes)
+        ref = [final_logits_decode(x, m, g["norm.weight"], g["head.weight"], norm_eps=tdr.NORM_EPS, head_chunk_size=4096)
+               for x, m in zip(xs, mixes)]
+        mx.eval(*hid, *lg)
+        for r in range(rows):
+            assert np.array_equal(_bits(hid[r]), _bits(ref[r][0]))
+            assert np.array_equal(np.array(lg[r].view(mx.uint32)), np.array(ref[r][1].view(mx.uint32))), f"row {r}"

@@ -201,8 +201,8 @@ class StandIn:
 
 
 class StandInRows(StandIn):
-    """The stand-in with version 2's multi-row reuse hook: each row runs the stand-in's reuse rule with only the shared
-    compressed KV and top-k the verify hands it for that row."""
+    """The stand-in with version 2's multi-row hooks: each row runs the stand-in's rule for that layer kind with only the
+    shared state the verify hands it for that row, and hands back what the real rows blocks return."""
 
     def __init__(self, seed: int = 0) -> None:
         super().__init__(seed)
@@ -221,6 +221,54 @@ class StandInRows(StandIn):
             routes.append(route)
         self.shared_attn = saved
         return mx.stack(outs), mx.stack(pres), self.windows[layer_id], routes
+
+    def _decode_sliding_rows(self, layer_id, x, pre_mix, start_pos, *, row_exact=False):
+        self.rows_calls += 1
+        outs, pres, routes = [], [], []
+        for r in range(x.shape[0]):
+            fn = self._decode_layer0 if layer_id == 0 else (lambda *a: self._decode_sliding(layer_id, *a))
+            y, p, self.windows[layer_id], route = fn(x[r], pre_mix[r], start_pos + r)
+            outs.append(y)
+            pres.append(p)
+            routes.append(route)
+        return mx.stack(outs), mx.stack(pres), self.windows[layer_id], routes
+
+    def _with_shared(self, row_shared):
+        sa = SharedAttentionRuntime()
+        sa.compress_kv, sa.index_k, sa.topk_idxs, sa.candidates = row_shared
+        self.shared_attn = sa
+        return sa
+
+    def _decode_source_rows(self, layer_id, x, pre_mix, start_pos, shared, *, capture=False, row_exact=False):
+        self.rows_calls += 1
+        saved = self.shared_attn
+        outs, pres, routes, out = [], [], [], []
+        for r in range(x.shape[0]):
+            sa = self._with_shared(shared[r])
+            y, p, self.windows[layer_id], self.compressed_caches[layer_id], route, _ = self._decode_source(
+                layer_id, x[r], pre_mix[r], start_pos + r)
+            c = self.compressor_states.get(layer_id)
+            copies = (mx.array(c.kv_state), mx.array(c.score_state)) if capture and c is not None else None
+            out.append((self.compressed_caches[layer_id], (sa.compress_kv, sa.index_k, sa.topk_idxs, sa.candidates), copies))
+            outs.append(y)
+            pres.append(p)
+            routes.append(route)
+        self.shared_attn = saved
+        return mx.stack(outs), mx.stack(pres), self.windows[layer_id], routes, out
+
+    def _decode_index_source_rows(self, layer_id, x, pre_mix, start_pos, shared, *, row_exact=False):
+        self.rows_calls += 1
+        saved = self.shared_attn
+        outs, pres, routes, out = [], [], [], []
+        for r in range(x.shape[0]):
+            sa = self._with_shared(shared[r])
+            y, p, self.windows[layer_id], route, _ = self._decode_index_source(layer_id, x[r], pre_mix[r], start_pos + r)
+            out.append((sa.compress_kv, sa.index_k, sa.topk_idxs, sa.candidates))
+            outs.append(y)
+            pres.append(p)
+            routes.append(route)
+        self.shared_attn = saved
+        return mx.stack(outs), mx.stack(pres), self.windows[layer_id], routes, out
 
 
 N_REUSE = sum(1 for k in range(tdr.N_LAYERS)
@@ -284,7 +332,7 @@ def test_verify_equals_sequential_decode(start: int, k: int, cls) -> None:
     for a, b in zip(_state_bits(rt), _state_bits(ref_rt), strict=True):
         assert np.array_equal(a, b)
     if cls is StandInRows:
-        assert rt.rows_calls == N_REUSE == 30
+        assert rt.rows_calls == tdr.N_LAYERS == N_REUSE + 10
 
 
 @pytest.mark.parametrize("cls", [StandIn, StandInRows])
@@ -366,3 +414,30 @@ def test_the_store_sees_one_walk_during_a_verify() -> None:
     verify_rows_impl(rt, TOKENS[20:23])
     assert seen and all(seen)
     assert rt.expert_store.same_layer_same_walk is False
+
+
+def test_control_source_rows_capture_only_the_last_row() -> None:
+    # If the source hook reported the last row's compressed cache and compressor copies for every row, a rollback that
+    # keeps fewer rows would restore the wrong state: the rollback check must see it.
+    class LastCapture(StandInRows):
+        def _decode_source_rows(self, *a, **kw):
+            y, p, ring, routes, out = super()._decode_source_rows(*a, **kw)
+            return y, p, ring, routes, [(out[-1][0], s, out[-1][2]) for _, s, _ in out]
+
+    start, k = 131, 5
+    _, plain = _sequential(start + k + 40)
+    failures = 0
+    for accepted in range(1, k):
+        rt = LastCapture()
+        for t in TOKENS[:start]:
+            tdr.TextDecodeRuntime._decode_token_impl(rt, t)
+        draft = list(TOKENS[start:start + k])
+        draft[accepted] = (draft[accepted] + 1) % VOCAB
+        out = verify_rows_impl(rt, draft)
+        rollback(rt, out.checkpoint, accepted)
+        for p in range(start + accepted, start + accepted + 40):
+            res = tdr.TextDecodeRuntime._decode_token_impl(rt, TOKENS[p])
+            if not np.array_equal(_bits(res.logits), _bits(plain[p].logits)):
+                failures += 1
+                break
+    assert failures > 0

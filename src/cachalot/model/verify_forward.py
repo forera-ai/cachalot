@@ -22,19 +22,23 @@ What a layer-major order has to get right, and how:
 * The expert store (residency, predictions) sees the rows in layer-major order. On the exact path that cannot change outputs;
   under budget 0 it can change which experts are dropped (prediction P7 of the record). The store's
   `same_layer_same_walk` is set for the verify, so a layer requested once per row does not start a new walk (which would
-  expire every row's finished predictions for the next layer but the last row's). Still open in the row-by-row layers: an
-  earlier row's request for a layer expires a later row's finished prediction aimed at that same layer (its target layer
-  has been requested), so budget-0 drops there can exceed sequential decode's until those layers run all rows at once.
+  expire every row's finished predictions for the next layer but the last row's). With every layer multi-row (version 2) a
+  layer is requested once for all rows; the flag matters for version 1 and the per-row miss-budget path, where an earlier
+  row's request for a layer still expires a later row's finished prediction aimed at that layer.
 
-Version 2 (`multi_row=True`, the default): the 30 reuse layers run all rows in one call, `rt._decode_reuse_rows`
-(`verify_rows_blocks.compressed_reuse_block_rows`: the multi-row kernels, one router launch and one host sync for all rows,
-one expert-store request a layer under budget 0 or None, each distinct expert once on its rows). Each row gets its own shared
-compressed KV and top-k; the rows stay stacked between consecutive reuse layers. The other ten layers (0, 1, the four
-sources, the four index-only sources) still run row by row. Two steps go through MLX with R rows (wo_a, an expert that two
+Version 2 (`multi_row=True`, the default): every layer runs all rows in one call (`verify_rows_blocks`: the
+multi-row kernels, one router launch and one host sync for all rows, one expert-store request a layer under budget 0 or None,
+each distinct expert once on its rows): the 30 reuse layers through `rt._decode_reuse_rows`, the four sources (2, 8, 14,
+20) through `rt._decode_source_rows` (compressor, indexer and compressed-cache write still row by row inside, in row order),
+the four index-only sources (24, 28, 32, 36) through `rt._decode_index_source_rows` (the candidate-consumer indexer row by
+row), layers 0 and 1 (window attention only) through `rt._decode_sliding_rows`. Each row gets its own shared state in and
+out; Engram (layers 1 and 14) is applied per row before the rows are stacked; the rows stay stacked between layers. The
+final norm runs per row and the BF16 head once for all rows (`rt._final_logits_rows`). Two steps go through MLX with R rows (wo_a, an expert that two
 rows chose), so a row can differ from sequential decode in its last bits there; `row_exact=True` runs those one row at a time
 and is bit-identical. Version 1 is `multi_row=False`.
 
-A runtime without `_decode_reuse_rows`, a verify of more than `MAX_ROWS` rows, or `CACHALOT_FUSED_DECODE=0` runs version 1.
+A layer kind whose `_decode_*_rows` the runtime lacks runs row by row; a verify of more than `MAX_ROWS` rows or
+`CACHALOT_FUSED_DECODE=0` runs version 1 throughout.
 """
 
 from __future__ import annotations
@@ -155,24 +159,67 @@ def verify_rows_impl(rt, token_ids: list[int], *, checkpoint: bool = True, multi
             if layer_id in rt.compressed_caches:
                 st.compressed_caches[layer_id] = rt.compressed_caches[layer_id]
 
-    rows_fn = getattr(rt, "_decode_reuse_rows", None)
-    use_rows = bool(multi_row and rows_fn is not None and k_rows <= MAX_ROWS and reuse_rows_supported(rt.expert_store))
+    rows_ok = bool(multi_row and k_rows <= MAX_ROWS and reuse_rows_supported(rt.expert_store))
+    rows_fns = {
+        "sliding": getattr(rt, "_decode_sliding_rows", None),
+        "reuse": getattr(rt, "_decode_reuse_rows", None),
+        "source": getattr(rt, "_decode_source_rows", None),
+        "index_source": getattr(rt, "_decode_index_source_rows", None),
+    }
     stacked = None  # (x [R, hc, dim], pre_mix [R, hc], the per-row slices they were split into)
 
-    def run_rows(layer_id: int) -> None:
+    def rows_kind(layer_id: int) -> str | None:
+        if not rows_ok:
+            return None
+        if layer_id in (0, 1):
+            kind = "sliding"
+        elif layer_id in tdr.SOURCE_LAYERS:
+            kind = "source"
+        elif layer_id in tdr.INDEX_ONLY_SOURCE_LAYERS:
+            kind = "index_source"
+        elif _is_reuse_layer(layer_id):
+            kind = "reuse"
+        else:
+            return None
+        return kind if rows_fns[kind] is not None else None
+
+    def run_rows(layer_id: int, kind: str) -> None:
         nonlocal stacked
-        if layer_id in tdr.ENGRAM_LAYER_IDS or layer_id in rt.compressor_states or layer_id in rt.compressed_caches:
-            raise AssertionError(f"layer {layer_id} is not a plain reuse layer")
         for r in range(k_rows):
             if main_hiddens[r] is not None and layer_id in tdr.MTP_TARGET_LAYERS:
                 main_hiddens[r].append(mx.mean(xs[r], axis=0))
+            if layer_id in tdr.ENGRAM_LAYER_IDS:
+                rt._engram_decode_prefetch = {layer_id: prefetch[r][layer_id]} if layer_id in prefetch[r] else {}
+                xs[r] = rt._apply_engram(xs[r], layer_id, hash_rows[r])
         if stacked is not None and all(a is b for a, b in zip(stacked[2], xs + mixes, strict=True)):
             x_rows, mix_rows = stacked[0], stacked[1]
         else:
             x_rows, mix_rows = mx.stack(xs), mx.stack(mixes)
-        x_rows, mix_rows, rt.windows[layer_id], routes = rows_fn(
-            layer_id, x_rows, mix_rows, start_pos, [shared[r][0] for r in range(k_rows)],
-            [shared[r][2] for r in range(k_rows)], row_exact=row_exact)
+        fn = rows_fns[kind]
+        if kind == "sliding":
+            x_rows, mix_rows, rt.windows[layer_id], routes = fn(layer_id, x_rows, mix_rows, start_pos, row_exact=row_exact)
+        elif kind == "reuse":
+            if layer_id in rt.compressor_states or layer_id in rt.compressed_caches:
+                raise AssertionError(f"layer {layer_id} is not a plain reuse layer")
+            x_rows, mix_rows, rt.windows[layer_id], routes = fn(
+                layer_id, x_rows, mix_rows, start_pos, [shared[r][0] for r in range(k_rows)],
+                [shared[r][2] for r in range(k_rows)], row_exact=row_exact)
+        elif kind == "index_source":
+            x_rows, mix_rows, rt.windows[layer_id], routes, out = fn(
+                layer_id, x_rows, mix_rows, start_pos, list(shared), row_exact=row_exact)
+            for r in range(k_rows):
+                shared[r] = out[r]
+        else:
+            x_rows, mix_rows, rt.windows[layer_id], routes, out = fn(
+                layer_id, x_rows, mix_rows, start_pos, list(shared), capture=checkpoint, row_exact=row_exact)
+            rt.compressed_caches[layer_id] = out[-1][0]
+            for r, (cache, row_shared, copies) in enumerate(out):
+                shared[r] = row_shared
+                if checkpoint:
+                    st = row_states[r]
+                    st.compressed_caches[layer_id] = cache
+                    if copies is not None:
+                        st.compressor_kv[layer_id], st.compressor_score[layer_id] = copies
         for r in range(k_rows):
             xs[r], mixes[r] = x_rows[r], mix_rows[r]
             rt._trace_decode_route(layer_id, start_pos + r, routes[r])
@@ -186,8 +233,9 @@ def verify_rows_impl(rt, token_ids: list[int], *, checkpoint: bool = True, multi
         store.same_layer_same_walk = True
     try:
         for layer_id in range(tdr.N_LAYERS):
-            if use_rows and _is_reuse_layer(layer_id):
-                run_rows(layer_id)
+            kind = rows_kind(layer_id)
+            if kind is not None:
+                run_rows(layer_id, kind)
             else:
                 for r in range(k_rows):
                     run(r, layer_id)
@@ -196,13 +244,18 @@ def verify_rows_impl(rt, token_ids: list[int], *, checkpoint: bool = True, multi
             store.same_layer_same_walk = held
 
     logits, hiddens, mains = [], [], []
+    final_rows = getattr(rt, "_final_logits_rows", None) if rows_ok else None
+    if final_rows is not None:
+        hiddens, logits = final_rows(xs, mixes)
+    else:
+        for r in range(k_rows):
+            hidden, lg = tdr.final_logits_decode(
+                xs[r], mixes[r], rt._global("norm.weight"), rt._global("head.weight"),
+                norm_eps=tdr.NORM_EPS, head_chunk_size=rt.head_chunk_size,
+            )
+            logits.append(lg)
+            hiddens.append(hidden)
     for r in range(k_rows):
-        hidden, lg = tdr.final_logits_decode(
-            xs[r], mixes[r], rt._global("norm.weight"), rt._global("head.weight"),
-            norm_eps=tdr.NORM_EPS, head_chunk_size=rt.head_chunk_size,
-        )
-        logits.append(lg)
-        hiddens.append(hidden)
         mains.append(mx.concatenate(main_hiddens[r], axis=-1) if main_hiddens[r] else None)
     mx.eval(*logits, *hiddens, *(m for m in mains if m is not None))
 

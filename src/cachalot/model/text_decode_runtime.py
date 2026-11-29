@@ -1607,6 +1607,73 @@ class TextDecodeRuntime:
             **self._common_block_kwargs(layer_id, compressed=True),
         )
 
+    def _final_logits_rows(self, xs: list, pre_mixes: list) -> tuple[list, list]:
+        """`final_logits_decode` for R rows (the speculative verify): each row's final hidden as one-row decode computes it,
+        then the BF16 head read once for all rows (`decode_rows_metal.bf16_gemv_f32_rows`, bit-identical per row to the
+        one-row head) when the one-row path would take its BF16 fast path. Not used by decode."""
+        from cachalot.model.decode_rows_metal import MAX_ROWS as _ROWS
+        from cachalot.model.decode_rows_metal import bf16_gemv_f32_rows
+        from cachalot.model.model_boundary_mlx import collapse_final_hidden_decode, parallel_head_logits_decode
+
+        norm, head = self._global("norm.weight"), self._global("head.weight")
+        hiddens = [collapse_final_hidden_decode(x, m, norm, norm_eps=NORM_EPS) for x, m in zip(xs, pre_mixes, strict=True)]
+        fast = (head.dtype == mx.bfloat16 and head.shape[1] % 64 == 0 and len(hiddens) <= _ROWS
+                and os.environ.get("CACHALOT_BF16_HEAD", "1") != "0")
+        if fast:
+            logits = bf16_gemv_f32_rows(mx.stack([h.astype(mx.float32) for h in hiddens]), head)
+            return hiddens, [logits[r] for r in range(len(hiddens))]
+        return hiddens, [parallel_head_logits_decode(h, head, chunk_size=self.head_chunk_size) for h in hiddens]
+
+    def _decode_sliding_rows(self, layer_id: int, x: mx.array, pre_mix: mx.array, start_pos: int, *,
+                             row_exact: bool = False):
+        """`_decode_layer0` / `_decode_sliding` for R consecutive positions (the speculative verify): see
+        `verify_rows_blocks.sliding_window_block_rows`. Not used by decode."""
+        from cachalot.model.verify_rows_blocks import sliding_window_block_rows
+
+        return sliding_window_block_rows(
+            layer_id, x, start_pos=start_pos, pre_mix=pre_mix, window_cache=self.windows[layer_id], row_exact=row_exact,
+            **self._common_block_kwargs(layer_id, compressed=False),
+        )
+
+    def _decode_source_rows(self, layer_id: int, x: mx.array, pre_mix: mx.array, start_pos: int, shared: list, *,
+                            capture: bool = False, row_exact: bool = False):
+        """`_decode_source` for R consecutive positions (the speculative verify): see
+        `verify_rows_blocks.compressed_source_block_rows`. Not used by decode."""
+        from cachalot.model.verify_rows_blocks import compressed_source_block_rows
+
+        ratio = SOURCE_LAYERS[layer_id]
+        t = lambda name: self._t(layer_id, name)  # noqa: E731
+        return compressed_source_block_rows(
+            layer_id, x, start_pos=start_pos, pre_mix=pre_mix, compress_ratio=ratio,
+            window_cache=self.windows[layer_id], compressed_cache=self.compressed_caches[layer_id],
+            compressor_state=None if ratio == 1 else self.compressor_states[layer_id],
+            indexer_state=self.indexer_states[layer_id], shared=shared,
+            compressor_norm_weight=t("attn.compressor.norm.weight"),
+            compressor_wkv_weight=t("attn.compressor.wkv.weight"),
+            compressor_wgate_weight=None if ratio == 1 else t("attn.compressor.wgate.weight"),
+            indexer_weights_proj_weight=t("attn.indexer.weights_proj.weight"),
+            indexer_wq_b_weight=t("attn.indexer.wq_b.weight"),
+            indexer_wq_b_scales=t("attn.indexer.wq_b.scale"),
+            indexer_wk_weight=t("attn.indexer.wk.weight"),
+            indexer_k_norm_weight=t("attn.indexer.k_norm.weight"),
+            index_topk=INDEX_TOPK, capture=capture, row_exact=row_exact,
+            **self._common_block_kwargs(layer_id, compressed=True),
+        )
+
+    def _decode_index_source_rows(self, layer_id: int, x: mx.array, pre_mix: mx.array, start_pos: int, shared: list, *,
+                                  row_exact: bool = False):
+        """`_decode_index_source` for R consecutive positions (the speculative verify): see
+        `verify_rows_blocks.compressed_index_source_block_rows`. Not used by decode."""
+        from cachalot.model.verify_rows_blocks import compressed_index_source_block_rows
+
+        t = lambda name: self._t(layer_id, name)  # noqa: E731
+        return compressed_index_source_block_rows(
+            layer_id, x, start_pos=start_pos, pre_mix=pre_mix, compress_ratio=1, window_cache=self.windows[layer_id],
+            shared=shared, indexer_weights_proj_weight=t("attn.indexer.weights_proj.weight"),
+            indexer_wq_b_weight=t("attn.indexer.wq_b.weight"), indexer_wq_b_scales=t("attn.indexer.wq_b.scale"),
+            index_topk=INDEX_TOPK, row_exact=row_exact, **self._common_block_kwargs(layer_id, compressed=True),
+        )
+
     def _decode_index_source(
         self,
         layer_id: int,

@@ -365,6 +365,46 @@ At one row version 2 costs 0.1-0.3 ms a layer more than the one-row block (host 
 1.04 at R 5 before the traced expert chain, which then saved 0.26 / 0.32 ms a layer, in-process ABBA). These are wall times
 with the host included, but the overlap and the trunk cache behaviour are the synthetic ones: S1e prices the real `m`.
 
+### The verify forward, version 2 complete, 2026-11-29 (0.94.0): every layer multi-row
+
+Hamed: "Source layers first". The three attention block kinds share one skeleton (`verify_rows_blocks._block_rows`: hc,
+projections, RoPE, window ring, sparse attention, wo_a, wo_b, hc post, MoE, all multi-row) with a per-kind middle step
+between the projections and the attention:
+
+* **reuse** (30 layers): nothing; each row's shared compressed KV and top-k.
+* **source** (2, 8, 14 at ratio 2; 20 at ratio 1 with candidates): the compressor, the indexer (`indexer_decode_base`, or
+  `indexer_decode_candidate_source` at layer 20) and the compressed-cache write, called once per row in row order exactly as
+  the shipped one-row block calls them (their state, the compressor buffers and the indexer K cache, is sequential). Each
+  row's compressed cache, shared tuple (cache, index K, top-k, candidates) and compressor copies come back for the next
+  layers and for rollback; attention reads the last row's cache within each row's bound.
+* **index-only source** (24, 28, 32, 36): the candidate-consumer indexer once per row (it holds a host sync of its own,
+  `.item()` on the candidate count: R syncs a layer).
+* **sliding** (0, 1): window attention only.
+
+The head: each row's final norm, then the BF16 head read once for all rows (`_final_logits_rows`, through the 0.90.0 rows
+kernel). Engram at layers 1 and 14 runs per row before stacking. With every layer multi-row the store gets one request a layer
+for all rows, so 0.93.0's open prediction-expiry case is left only in version 1 and the per-row miss-budget path.
+
+**Tested (measured).** `tests/test_verify_rows_blocks.py`, 53 cases at DeepSeek's shapes with synthetic weights, from
+synthetic mid-sequence state: `row_exact` bit-identical to the shipped one-row blocks run in sequence for the source (layers
+8 and 14 at ratio 2 from starts 0, 1, 127, 301, 1000 with R 3-8, including an odd start that finds a half-filled
+compressor; layer 20 at ratio 1 with candidates from 0, 300, 999), the index-only source (0, 57, 300, 1000) and the sliding
+layers (0 and 1, ring wrap at 126). That covers every row's output, FFN pre-mix and route, the compressed cache after each
+row, top-k, candidates, final indexer K and compressor state. The four runtime wrappers and the rows head (both head paths)
+are bit-identical too. `tests/test_verify_forward.py` (24): every orchestration and rollback case with all four kinds through
+the stand-in hooks; a control that reports the last row's capture for every row breaks rollback.
+
+**Priced (measured parts, derived total; `micro_verify_rows_v2.py --kind`, synthetic, clean windows).** Per extra verified
+row, a layer: reuse 0.23-0.35 ms, source 0.63-0.76, index-only source 0.64-0.90, sliding 0.23-0.28 (one-row blocks
+1.18-1.94). The source and index-only layers stay dearer because their compressor and indexer still run per row. Assembled
+over 40 layers (layer 20 assumed at the source price) and the rows head: **~12.5-18 ms a verified row, host graph building
+included**, against the 7.8-13.1 (central 10) derived from parts without the host. The synthetic store has 24 live experts, so
+rows share experts far more than on the model; lower overlap adds expert reads (up to ~4.2-6.7 ms a row at overlap 0-0.5,
+0.91.0).
+
+**D2 at that m (derived):** `B / ((B + m d + draft) / T(d))`, B 89.8, draft 20-25 ms (unmeasured on 1017): m 12.5 1.55-1.60x
+at d 3-4; m 15 1.46-1.53x; m 18 1.37-1.44x; m 21 1.29-1.37x. Still above the 10 % stop rule at every value; S1e measures m.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.

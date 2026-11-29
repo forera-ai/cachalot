@@ -191,6 +191,8 @@ S1c done in 0.87.0: rollback after a verify, bit-identical continuation against 
 
 S1b part 1 done in 0.88.0: a row-exact R-row FP8 GEMV (fp16 activations, exact for E4M3 values), 49 bit-identity cases; the attention projections add ~1.9-2.4 ms a verified row. Design fork for Hamed: MLX's multi-row kernels for wo_a and the routed experts are cheaper but not row-exact.
 
+Verify forward version 2 complete in 0.94.0: every layer and the head multi-row; `row_exact` bit-identical to the shipped blocks; synthetic assembled ~12.5-18 ms a verified row (host included), D2 ~1.37-1.60x at d 3-4 with a 20-25 ms draft; S1e next.
+
 Verify forward version 2 in 0.93.0: the 30 reuse layers run all rows in one call (`verify_rows_blocks`); an extra row ~0.23-0.35 ms a layer against ~1.2 for a one-row block (synthetic); `row_exact` bit-identical to the shipped block; the store keeps one walk during a verify.
 
 Verify forward version 1 in 0.92.0: the layer-major K-row orchestration (per-row shared state, Engram prefetch, rollback capture), bit-identical to the shipped sequential decode on a stand-in runtime (11 cases); not faster by design. Version 2 (multi-row reuse layers and MoE) is designed in the record.

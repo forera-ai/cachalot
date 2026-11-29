@@ -53,9 +53,18 @@ from cachalot.model.decode_rows_metal import (
     rope_apply_rows,
     route_topk_rows,
 )
-from cachalot.model.fp8_act_mlx import fp8_roundtrip_activation_mlx
+from cachalot.model.compressor_mlx import compressor_forward
+from cachalot.model.fp4_act_mlx import fp4_act_roundtrip_mlx
 from cachalot.model.fp8_fused_metal import act_quant_o
+from cachalot.model.fp8_fused_metal import fp8_roundtrip_fused as fp8_roundtrip_activation_mlx
 from cachalot.model.fp8_gemv_rows_metal import fp8_linear_rows
+from cachalot.model.indexer_mlx import (
+    IndexerDecodeResult,
+    indexer_decode_base,
+    indexer_decode_candidate_consumer,
+    indexer_decode_candidate_source,
+)
+from cachalot.model.norm_rope_mlx import apply_rotary_emb
 from cachalot.model.router_mlx import RouterResult
 from cachalot.model.shared_expert_metal import _fused_w13
 from cachalot.model.sparse_attn_mlx import get_window_topk_idxs
@@ -288,18 +297,16 @@ def moe_rows_forward(
 
 
 # ------------------------------------------------------------------------------------------------------------------
-# Reuse block
+# Attention blocks: one skeleton, three middles
 # ------------------------------------------------------------------------------------------------------------------
-def compressed_reuse_block_rows(
+def _block_rows(
     layer_id: int,
     x: mx.array,
     *,
     start_pos: int,
     pre_mix: mx.array,
-    compress_ratio: int,
     window_cache: mx.array,
-    compress_kvs: list[mx.array],
-    topks: list[mx.array],
+    middle,
     hc_attn_fn, hc_attn_scale, hc_attn_base, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
     attn_norm_weight, ffn_norm_weight,
     rope_cos, rope_sin, attn_sink, q_norm_weight, kv_norm_weight,
@@ -318,12 +325,12 @@ def compressed_reuse_block_rows(
     o_lora_rank: int = 1024,
     row_exact: bool = False,
     **_unused,
-) -> tuple[mx.array, mx.array, mx.array, list[RouterResult]]:
+):
     """
-    x [R, hc, hidden] for positions start_pos .. start_pos + R - 1, pre_mix [R, hc]; `compress_kvs[r]` and `topks[r]` are
-    the shared compressed KV and top-k row r's own one-row step would read. Returns (x [R, hc, hidden], ffn_pre [R, hc],
-    the window ring after all R writes, per-row RouterResult). `row_exact` runs wo_a and the routed experts one row at a
-    time (the reference for everything else, and the price of exactness).
+    The shared skeleton of the three compressed-attention blocks for R rows. `middle(attn_input, qr, positions)` is the
+    layer kind's own step between the projections and the attention (nothing, the indexer, or the compressor, indexer
+    and compressed-cache write, row by row in row order) and returns (compressed KV the attention reads, each row's top-k,
+    each row's compressed length, anything the caller needs back).
     """
     n_rows = x.shape[0]
     if x.ndim != 3 or x.shape[1] != hc_mult or pre_mix.shape != (n_rows, hc_mult):
@@ -332,20 +339,7 @@ def compressed_reuse_block_rows(
         raise ValueError(f"1 <= rows <= {min(MAX_ROWS, window_size)} required, got {n_rows}")
     if window_cache.shape != (window_size, head_dim):
         raise ValueError(f"window_cache shape {window_cache.shape} != {(window_size, head_dim)}")
-    if len(compress_kvs) != n_rows or len(topks) != n_rows:
-        raise ValueError("one shared compressed KV and one top-k per row required")
     positions = [start_pos + r for r in range(n_rows)]
-    for r, (ckv, tk) in enumerate(zip(compress_kvs, topks, strict=True)):
-        if ckv is None:
-            raise RuntimeError("shared_attn.compress_kv is None; a KV-source layer must run before this consumer")
-        if tk is None:
-            raise RuntimeError("shared_attn.topk_idxs is None; an index-source layer must run before this consumer")
-        if ckv.ndim != 2 or ckv.shape[1] != head_dim:
-            raise ValueError(f"shared compressed KV must have shape [N,{head_dim}], got {ckv.shape}")
-        compress_len = (positions[r] + 1) // compress_ratio
-        if compress_len > ckv.shape[0]:
-            raise IndexError(f"compress_len {compress_len} exceeds shared compressed cache length {ckv.shape[0]}")
-
     pos_idx = mx.array(positions, dtype=mx.int32)
     cos_rows = rope_cos[pos_idx]
     sin_rows = rope_sin[pos_idx]
@@ -365,7 +359,7 @@ def compressed_reuse_block_rows(
 
     kv = rms_norm_rows(qkv[:, q_rank:], kv_norm_weight, eps=norm_eps)
     kv = mx.concatenate([kv[:, :-rope_head_dim], rope_apply_rows(kv[:, -rope_head_dim:], cos_rows, sin_rows)], axis=-1)
-    kv = fp8_roundtrip_activation_mlx(kv.reshape(-1)).reshape(n_rows, head_dim)
+    kv = fp8_roundtrip_activation_mlx(kv)
 
     snap = window_snapshot(window_cache, start_pos, n_rows)
     ring = window_cache
@@ -373,7 +367,8 @@ def compressed_reuse_block_rows(
         slot = positions[r] % window_size
         ring = mx.concatenate([ring[:slot], kv[r:r + 1], ring[slot + 1:]], axis=0)
 
-    comp = compress_kvs[-1]  # the latest publication; every row reads only below its own bound
+    comp, topks, compress_lens, extra = middle(attn_input, qr, positions)
+
     idx_rows = []
     for r, p in enumerate(positions):
         window_idxs = get_window_topk_idxs(window_size, seqlen=1, start_pos=p)[0]
@@ -381,6 +376,8 @@ def compressed_reuse_block_rows(
             idx_rows.append(window_idxs)
         else:
             idx_rows.append(mx.concatenate([window_idxs, (topks[r] + window_size).astype(mx.int32)]))
+    if comp is None or not any(compress_lens):
+        comp = mx.zeros((0, head_dim), dtype=ring.dtype)
     o = sparse_attention_decode_rows(q, ring, snap, comp, attn_sink, pad_index_rows(idx_rows), head_dim ** -0.5,
                                      start_pos=start_pos)
     o = mx.concatenate([o[:, :, :-rope_head_dim],
@@ -410,4 +407,221 @@ def compressed_reuse_block_rows(
         shared_w2_scales=shared_w2_scales, shared_w3=shared_w3, shared_w3_scales=shared_w3_scales, row_exact=row_exact,
     )
     x = hc_post_rows(ffn_out, residual, ffn_post, ffn_comb)
-    return x, ffn_pre, ring, routes
+    return x, ffn_pre, ring, routes, extra
+
+
+def _check_shared_kv(ckv, positions_r: int, compress_ratio: int, head_dim: int) -> int:
+    if ckv is None:
+        raise RuntimeError("shared_attn.compress_kv is None; a KV-source layer must run before this consumer")
+    if ckv.ndim != 2 or ckv.shape[1] != head_dim:
+        raise ValueError(f"shared compressed KV must have shape [N,{head_dim}], got {ckv.shape}")
+    compress_len = (positions_r + 1) // compress_ratio
+    if compress_len > ckv.shape[0]:
+        raise IndexError(f"compress_len {compress_len} exceeds shared compressed cache length {ckv.shape[0]}")
+    return compress_len
+
+
+def compressed_reuse_block_rows(
+    layer_id: int,
+    x: mx.array,
+    *,
+    start_pos: int,
+    pre_mix: mx.array,
+    compress_ratio: int,
+    window_cache: mx.array,
+    compress_kvs: list[mx.array],
+    topks: list[mx.array],
+    row_exact: bool = False,
+    **weights,
+) -> tuple[mx.array, mx.array, mx.array, list[RouterResult]]:
+    """
+    `block_compressed_reuse.compressed_reuse_block_decode` for R rows: x [R, hc, hidden] for positions start_pos ..
+    start_pos + R - 1, pre_mix [R, hc]; `compress_kvs[r]` and `topks[r]` are the shared compressed KV and top-k row r's own
+    one-row step would read. Returns (x [R, hc, hidden], ffn_pre [R, hc], the window ring after all R writes, per-row
+    RouterResult). `row_exact` runs wo_a and the routed experts one row at a time.
+    """
+    n_rows = x.shape[0]
+    if len(compress_kvs) != n_rows or len(topks) != n_rows:
+        raise ValueError("one shared compressed KV and one top-k per row required")
+    head_dim = weights.get("head_dim", 512)
+
+    def middle(attn_input, qr, positions):
+        lens = []
+        for r, p in enumerate(positions):
+            if topks[r] is None:
+                raise RuntimeError("shared_attn.topk_idxs is None; an index-source layer must run before this consumer")
+            lens.append(_check_shared_kv(compress_kvs[r], p, compress_ratio, head_dim))
+        # the latest publication; every row reads only below its own bound
+        return compress_kvs[-1], topks, lens, None
+
+    y, ffn_pre, ring, routes, _ = _block_rows(layer_id, x, start_pos=start_pos, pre_mix=pre_mix, window_cache=window_cache,
+                                             middle=middle, row_exact=row_exact, **weights)
+    return y, ffn_pre, ring, routes
+
+
+def compressed_index_source_block_rows(
+    layer_id: int,
+    x: mx.array,
+    *,
+    start_pos: int,
+    pre_mix: mx.array,
+    compress_ratio: int,
+    window_cache: mx.array,
+    shared: list[tuple],
+    indexer_weights_proj_weight: mx.array,
+    indexer_wq_b_weight: mx.array,
+    indexer_wq_b_scales: mx.array,
+    index_topk: int = 512,
+    row_exact: bool = False,
+    **weights,
+):
+    """
+    `block_compressed_index_source.compressed_index_source_block_decode` for R rows (the index-only sources 24, 28, 32,
+    36). `shared[r]` is row r's (compress_kv, index_k, topk_idxs, candidates) on entry. The candidate-consumer indexer runs
+    once per row in row order (it holds a host sync of its own). Returns (x, ffn_pre, ring, routes, each row's shared
+    tuple after the layer: its new top-k published).
+    """
+    n_rows = x.shape[0]
+    if len(shared) != n_rows:
+        raise ValueError("one shared state per row required")
+    head_dim = weights.get("head_dim", 512)
+
+    def middle(attn_input, qr, positions):
+        topks, lens, out = [], [], []
+        for r, p in enumerate(positions):
+            ckv, index_k, topk, cands = shared[r]
+            if topk is None:
+                raise RuntimeError("shared_attn.topk_idxs is None; an index-source layer must run before this consumer")
+            if index_k is None:
+                raise RuntimeError("shared_attn.index_k is None; layer 20 must publish index K before an index-only source")
+            if cands is None:
+                raise RuntimeError("shared_attn.candidates is None; layer 20 must publish candidate blocks first")
+            if ckv is None or ckv.ndim != 2 or ckv.shape[1] != head_dim:
+                raise ValueError(f"shared compressed KV must have shape [N,{head_dim}]")
+            result = indexer_decode_candidate_consumer(
+                x=attn_input[r], qr=qr[r], start_pos=p, compress_ratio=compress_ratio, index_k=index_k, candidates=cands,
+                rope_cos=weights["rope_cos"], rope_sin=weights["rope_sin"],
+                weights_proj_weight=indexer_weights_proj_weight, wq_b_weight=indexer_wq_b_weight,
+                wq_b_scales=indexer_wq_b_scales, index_topk=index_topk,
+            )
+            lens.append(_check_shared_kv(ckv, p, compress_ratio, head_dim))
+            topks.append(result.topk_idxs)
+            out.append((ckv, index_k, result.topk_idxs, cands))
+        return shared[-1][0], topks, lens, out
+
+    return _block_rows(layer_id, x, start_pos=start_pos, pre_mix=pre_mix, window_cache=window_cache, middle=middle,
+                       row_exact=row_exact, **weights)
+
+
+def compressed_source_block_rows(
+    layer_id: int,
+    x: mx.array,
+    *,
+    start_pos: int,
+    pre_mix: mx.array,
+    compress_ratio: int,
+    window_cache: mx.array,
+    compressed_cache: mx.array,
+    compressor_state,
+    indexer_state,
+    shared: list[tuple],
+    compressor_norm_weight: mx.array,
+    compressor_wkv_weight: mx.array,
+    compressor_wgate_weight: mx.array | None,
+    indexer_weights_proj_weight: mx.array,
+    indexer_wq_b_weight: mx.array,
+    indexer_wq_b_scales: mx.array,
+    indexer_wk_weight: mx.array,
+    indexer_k_norm_weight: mx.array,
+    index_topk: int = 512,
+    capture: bool = False,
+    row_exact: bool = False,
+    **weights,
+):
+    """
+    `block_compressed_source.compressed_source_block_decode` for R rows (the KV and index sources 2, 8, 14, 20). The
+    compressor, the indexer and the compressed-cache write run once per row in row order, exactly as R one-row steps run
+    them (their state is sequential); everything around them is multi-row. `shared[r]` is row r's shared tuple on entry.
+    Returns (x, ffn_pre, ring, routes, rows) where rows[r] = (compressed cache after row r, row r's shared tuple after the
+    layer, (compressor kv, score) copies after row r when `capture` and the layer has a compressor state, else None).
+    """
+    n_rows = x.shape[0]
+    if len(shared) != n_rows:
+        raise ValueError("one shared state per row required")
+    head_dim = weights.get("head_dim", 512)
+    rope_head_dim = weights.get("rope_head_dim", 64)
+    norm_eps = weights.get("norm_eps", 1e-20)
+    rope_cos, rope_sin = weights["rope_cos"], weights["rope_sin"]
+    if compressed_cache.ndim != 2 or compressed_cache.shape[1] != head_dim:
+        raise ValueError(f"compressed_cache must have shape [N,{head_dim}], got {compressed_cache.shape}")
+    candidate_source = layer_id == 20
+
+    def middle(attn_input, qr, positions):
+        cache = compressed_cache
+        topks, lens, out = [], [], []
+        for r, p in enumerate(positions):
+            latent = compressor_forward(
+                attn_input[r].reshape(1, 1, -1), start_pos=p, compress_ratio=compress_ratio,
+                norm_weight=compressor_norm_weight, wkv_weight=compressor_wkv_weight,
+                wgate_weight=compressor_wgate_weight, state=compressor_state, eps=norm_eps,
+            )
+            if latent is not None and latent.shape != (1, 1, head_dim):
+                raise ValueError(f"Unexpected compressor latent shape {latent.shape}")
+            latent_1d = None if latent is None else latent.reshape(head_dim)
+            if (p + 1) // compress_ratio == 0:
+                result = IndexerDecodeResult(topk_idxs=mx.empty((0,), dtype=mx.int32), compress_len=0)
+            else:
+                kw = dict(x=attn_input[r], qr=qr[r], latent=latent_1d, start_pos=p, compress_ratio=compress_ratio,
+                          state=indexer_state, rope_cos=rope_cos, rope_sin=rope_sin,
+                          weights_proj_weight=indexer_weights_proj_weight, wq_b_weight=indexer_wq_b_weight,
+                          wq_b_scales=indexer_wq_b_scales, wk_weight=indexer_wk_weight,
+                          k_norm_weight=indexer_k_norm_weight, norm_eps=norm_eps, index_topk=index_topk)
+                result = indexer_decode_candidate_source(**kw) if candidate_source else indexer_decode_base(**kw)
+            if latent_1d is not None:
+                end_pos = p + 1
+                if end_pos % compress_ratio:
+                    raise ValueError(f"Compressor emitted latent at an invalid position: start_pos={p}, ratio={compress_ratio}")
+                slot = end_pos // compress_ratio - 1
+                if slot >= cache.shape[0]:
+                    raise IndexError(f"compressed slot {slot} exceeds cache length {cache.shape[0]}")
+                rope_pos = end_pos - compress_ratio
+                latent_rope = apply_rotary_emb(latent_1d[None, -rope_head_dim:], rope_cos[rope_pos:rope_pos + 1],
+                                               rope_sin[rope_pos:rope_pos + 1])[0]
+                ckv = mx.concatenate([latent_1d[:-rope_head_dim], latent_rope], axis=-1)
+                ckv = fp4_act_roundtrip_mlx(ckv, block_size=16, scale_dtype="e4m3")
+                cache = mx.concatenate([cache[:slot], ckv[None, :], cache[slot + 1:]], axis=0)
+            prev = shared[r]
+            row_shared = (cache, indexer_state.k_cache, result.topk_idxs,
+                          result.candidates if candidate_source else prev[3])
+            copies = None
+            if capture and compressor_state is not None:
+                copies = (mx.array(compressor_state.kv_state), mx.array(compressor_state.score_state))
+            topks.append(result.topk_idxs)
+            lens.append(result.compress_len)
+            out.append((cache, row_shared, copies))
+        return cache, topks, lens, out
+
+    return _block_rows(layer_id, x, start_pos=start_pos, pre_mix=pre_mix, window_cache=window_cache, middle=middle,
+                       row_exact=row_exact, **weights)
+
+
+def sliding_window_block_rows(
+    layer_id: int,
+    x: mx.array,
+    *,
+    start_pos: int,
+    pre_mix: mx.array,
+    window_cache: mx.array,
+    row_exact: bool = False,
+    **weights,
+) -> tuple[mx.array, mx.array, mx.array, list[RouterResult]]:
+    """`block_layer0.layer0_block_decode` / `block_sliding_window.sliding_window_block_decode` for R rows (layers 0 and 1:
+    window attention only, no compressed KV). Returns (x, ffn_pre, the window ring after all R writes, per-row routes)."""
+    n_rows = x.shape[0]
+
+    def middle(attn_input, qr, positions):
+        return None, [mx.zeros((0,), dtype=mx.int32)] * n_rows, [0] * n_rows, None
+
+    y, ffn_pre, ring, routes, _ = _block_rows(layer_id, x, start_pos=start_pos, pre_mix=pre_mix, window_cache=window_cache,
+                                             middle=middle, row_exact=row_exact, **weights)
+    return y, ffn_pre, ring, routes
