@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.85.7): research sweep; D2 (DSpark speculation) reopened under budget 0, priced 1.45-1.6x
+>
+> Section 18.283, `docs/RESEARCH-SWEEP-2026-11-29.md`, record `docs/D2-BUDGET0-RECORD.md`. Hamed asked for an online sweep and for the levers to be planned with memory-light work first. Two findings. (1) Rapid-MLX (Apache-2.0) reports a 30.4-37.0 ms target-only DeepSeek V4.1 step on an M3 Ultra (256 GB, all weights resident) against our 76.7-78.0 ms floor, ~10 ms per extra verified row, and a 1-8-row fused decode attention kernel whose verify rows are bit-identical to its one-row kernel. (2) D2 was held in 18.56 on exact-path constants (28 misses a token paid at every verify width); budget 0, shipped since 0.60.0, drops those misses, and D2 was never re-priced: from recorded constants plus Rapid-MLX's verify cost it is 1.45-1.6x at acceptance 0.72 (derived), and it clears the 10 % stop rule up to ~30 ms a row. The 1017 checkpoint carries the DSpark draft (2,401 `mtp.*` tensors). Measured (LIGHT, synthetic): the per-token KV concatenations in 30 reuse layers cost 0.7-1.2 ms at 25k and 2.2-2.6 at 64k, folded into D2's kernel. MLX 0.32.5 (2026-11-25) has no decode lever. No code or default changed. **First (LIGHT):** S1a, the multi-row in-place decode attention kernel and its exactness tests. **Needs Hamed:** a go, with estimates, for the MODEL steps S1d (acceptance on 1017, ~45-60 min) and S1e (verify cost in-process, ~1-1.5 h).
+
 > ## Start here (2026-11-17, 0.85.6): live GLM session read; the 512 band was not exercised and the machine was swapping
 >
 > Section 18.282. Hamed drove a Hermes session on `serve-glm.sh` (internal bank, no snapshots) and asked for it to be checked. No prefill fell in 128-511 tokens, so 0.84.0's threshold is still unchecked live (667 tokens 17.8 s, under 128 tokens 6.8-8.2 s, both as expected). The cold block took 558 s (clean arms 179-212 s) and a 3,115-token prefill 156 s; decode held 3.7-3.9 tok/s, then fell to 2.34 and 1.88 on the last two turns with unchanged read times. Afterwards swap stood at 5.1 of 6 GiB with 68k page-outs: host memory pressure is the leading hypothesis, not measured during the run (no purge after 0.85.5's copy, desktop applications open). The C# reply does not compile (`List<string>` into `string[]`, `.Length` on a list) and restarts itself mid-text. The block's pins are on disk now. Next: the same check with a 150-500-token follow-up, after `sudo purge` and with applications closed.
@@ -9646,6 +9650,29 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.283 Research sweep: D2 reopened under budget 0; Rapid-MLX's DeepSeek decode on our chip (0.85.7) — 2026-11-29
+
+**Goal.** Hamed: "Do a deep research and check online and available resources to see if there are any new technologies or projects which would help us to improve the cachalot by speed/accuracy/or any other lever and if there was something accountable, start by planning and checking that levers. Since currently I am working on some developments, maybe memory-heavy tasks on model actual tests won't be easily possible so, prioritize them accordingly."
+
+**Baseline (recorded).** 0.85.6; DeepSeek-V4.1-Flash-1017 through `serve.sh`, budget 0, 48 GiB: all-resident 76.7-78.0 ms exact / 78.3-80.1 budget 0, mixed budget-0 token 89.8 ms (18.248). D2 held in 18.56 (exact path, 126 ms, 28 misses a token): 0.92-1.12x. MLX 0.32.4. The routing traces and server dumps were deleted on 2026-11-15, so nothing could be replayed offline.
+
+**What was checked.** MLX/mlx-lm/mlx-vlm releases since 11-17; DeepSeek checkpoints; Rapid-MLX's DeepSeek V4.1 PRs 4987, 5010, 5043 and ten performance notes (read through `gh`, not cloned or run); antirez/ds4; llama.cpp expert streaming; arXiv September-November 2026 on MoE offloading (Tideway, Bevy, SeqMoE, PDScope, FlashMoE, SSD-LLaMA), position-independent KV reuse (DARIC, CacheWeave, ATTUNER), 2-bit MoE quantization (BitsMoE, ProQuant, router-guided low-rank compensation). Each item against the record (`docs/SPEED-RESEARCH-2026-10-03.md`, 18.55, 18.56, 18.75, 18.76, 18.234, the DeepInfer lane, LEDGER). Full table in the research file, section 5.
+
+**Findings.**
+1. *Reported (Rapid-MLX, not reproduced).* Target-only step 30.4-37.0 ms on an M3 Ultra 256 GB with 1017 requantized (2-bit routed g64, 8-bit shared, 4/8-bit attention projections), every weight resident; ~10.0 GB a token; GPU busy 33.0-37.6 ms; async eval every second layer. Verify 28.7 / 46.2 / 58.0 / 69.5 / 81.7 ms for 1-5 rows; 1-8-row fused decode attention (keys read in place, a snapshot of ring rows a later row overwrites, each verify row bit-identical to the one-row kernel); speculation at depth 2 1.32-1.86x, greedy only; a ring-rollback defect (rejected rows overwriting slots inside the next query's window) found and fixed (PR 4987). On 2026-10-03 the same project stood at 9.58 tok/s. LEDGER RX-STEP-M3U, RX-VERIFY-ROWS.
+2. *Derived.* Under budget 0 a verify amortises the whole forward. `(B + m (K-1) + d) / A` with B 89.8, d 25.3, p 0.72: 1.45-1.6x at m 8-12 ms, 1.30-1.34x at 20, 1.16-1.20x at 27. 18.234's "verify widens expert reads" applied the exact-path reasoning to the budget-0 era. LEDGER DS-D2-VERIFY's reopen line ("under ~8 ms") is marked expired.
+3. *Measured.* The 1017 checkpoint's index lists 2,401 `mtp.*` tensors (stages 0-2): the DSpark draft ships with what Cachalot serves.
+4. *Measured (LIGHT, synthetic tensors at the real shapes, busy desktop, two runs of `benchmarks/micro_attn_kv_concat.py`).* The two per-token concatenations in reuse-attention decode (ring slot write; ring plus compressed KV into one buffer) cost 0.011 ms a layer for the ring at any length and 0.011-0.075 ms for the compressed part from 2k to 64k: 0.7-1.2 ms a token at 25k, 2.2-2.6 at 64k (30 layers). LEDGER DS-KV-CONCAT. Under the stop rule alone; folded into D2's in-place multi-row kernel.
+5. MLX 0.32.5 (2026-11-25): #4827 (M3 Ultra `qmv_mma`, 3-16 rows, 4/8-bit) is in; #4852 still open; no decode lever on today's one-row path; an upgrade still needs the Pareto gate (#4769). mlx-vlm 0.8.x adds native DeepSeek DSpark (a second reference) and the DSML tool parser (Cachalot already uses the official encoder).
+
+**Plan (research file section 6, record fields 1-3 in `docs/D2-BUDGET0-RECORD.md` with nine predictions).** S1 D2 under budget 0: S1a multi-row in-place attention kernel (LIGHT), S1b row-exact verify forward and its synthetic timing (LIGHT), S1c rollback with an injected-rejection test (LIGHT), S1d acceptance on 1017 at budget 0, greedy and 0.6 (MODEL, ~45-60 min), S1e verify cost and drops in-process with a fresh routing trace (MODEL, ~1-1.5 h), S1f server knob off by default, A/B and Pareto (MODEL, Hamed's default). S2 floor anatomy against Rapid-MLX (code read LIGHT; one `profile_decode_gpu.py` run MODEL). S3 position-independent KV reuse priced from one ordinary Hermes session with `CACHALOT_SERVER_DUMP`.
+
+**Closed or not planned.** MLX 0.32.5 upgrade now; low-rank compensators (null 2-bit fits, 0.66.7-0.66.8); learned cache replacement (N0a: 3-5 %); Bevy-style interleaving before S1; Tideway/PDScope/SeqMoE without a code read; KV reuse across checkpoints.
+
+**Shipped.** Documentation and one instrument (`benchmarks/micro_attn_kv_concat.py`). No runtime code, default or numerics changed.
+
+**Needs Hamed.** A go for S1d and S1e when the machine can take a 48 GiB DeepSeek run; whether speculation's output change (target-distribution-preserving, not bit-identical to sequential budget 0) may be pursued to a knob.
 
 ### 18.282 The live GLM Hermes session on 0.85.5: the 512 band was not exercised, the machine was under memory pressure (0.85.6)
 

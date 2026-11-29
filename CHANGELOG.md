@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.85.7 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.85.7)" and section 18.283; `docs/RESEARCH-SWEEP-2026-11-29.md`, `docs/D2-BUDGET0-RECORD.md`. Research and planning; no runtime code or default changed.
+
+### Added
+- `docs/RESEARCH-SWEEP-2026-11-29.md`: an online sweep (MLX 0.32.5, mlx-vlm 0.8.x, Rapid-MLX's DeepSeek V4.1 notes and PRs, ds4, llama.cpp expert streaming, arXiv September-November 2026) checked against the record, with a plan ordered by what runs without loading the model.
+- `docs/D2-BUDGET0-RECORD.md`: the experiment record (baseline, nine predictions with falsifiers, intervention) for DSpark speculation under budget 0, written before any build.
+- `benchmarks/micro_attn_kv_concat.py`: prices the per-token KV concatenations in reuse-attention decode on synthetic tensors.
+
+### Measured, not shipped
+- The per-token concatenations in the 30 reuse-attention layers cost 0.7-1.2 ms a token at 25k and 2.2-2.6 ms at 64k (synthetic tensors, real shapes, two runs on a busy desktop); folded into the planned multi-row kernel.
+- The 1017 checkpoint carries the DSpark draft (2,401 `mtp.*` tensors).
+
+### Changed
+- LEDGER: DS-D2-VERIFY's reopen line is marked expired (set on the exact path; under budget 0 D2 clears 10 % up to ~30 ms a verified row, derived 1.45-1.6x at acceptance 0.72); new rows RX-STEP-M3U and RX-VERIFY-ROWS (Rapid-MLX, reported) and DS-KV-CONCAT.
+
 ## 0.85.6 (2026-11-17)
 
 HANDOFF "Start here (2026-11-17, 0.85.6)" and section 18.282. Measurement only; no code or default changed.
