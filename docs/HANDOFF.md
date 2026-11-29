@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.92.0): the verify forward, version 1: layer-major and exact; version 2 designed
+>
+> Section 18.291, `docs/D2-BUDGET0-RECORD.md`. Hamed: "Yes, build it". `cachalot.model.verify_forward.verify_rows(rt, token_ids)` runs K positions through the 40 layers layer by layer on the shipped one-row helpers, with per-row shared attention state, per-row Engram prefetch and rollback capture. On a stand-in runtime, against the shipped `_decode_token_impl`: logits, hidden, DSpark hidden and state bit-identical at six starts and K 1-8; rollback continues exactly; a control fails without per-row shared state (11 cases). Not faster by design. Correction: 40 layers, not 43, in the per-row prices (about 7 % lower). **Next (LIGHT):** version 2 for the 30 reuse layers and the MoE (design in the record). **Needs Hamed:** S1e's go once version 2 runs.
+
 > ## Start here (2026-11-29, 0.91.1): S1d: DSpark on 1017 under budget 0 accepts 2.85-2.89 tokens a round at depth 4
 >
 > Section 18.290, `docs/D2-BUDGET0-RECORD.md` S1d. Hamed: "Yes, run S1d". One guarded process (16 GiB, budget 0, 314 s), four 512-token prompts, 128 target tokens, 512 drafted blocks an arm. Tokens a round at verified depth 1-5: greedy 1.78 / 2.30 / 2.63 / 2.85 / 3.00; temperature 0.6 1.76 / 2.30 / 2.65 / 2.89 / 3.05. P5 held, P6 beaten, kill rule (under 2.0) not fired; confidence separates hits from misses (+2.06 against -0.57). Priced 1.61-1.69x at m 10.5 and depth 3-4, before the host. **Next (LIGHT):** the verify forward (layer-major driver on the rows kernels), then S1e. **Needs Hamed:** S1e's go when it is built.
@@ -9678,6 +9682,24 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.291 The verify forward, version 1 (0.92.0) — 2026-11-29
+
+**Goal.** Hamed: "Yes, build it" (0.91.1's closing question): the verify forward.
+
+**Approach.** Orchestration first, speed second. Version 1 is a layer-major driver beside `_decode_token_impl` (shipped path untouched) that runs every row through the shipped one-row layer helpers: exact by construction once the orchestration is right, and the reference version 2 is checked against.
+
+**What the layer-major order needed (found by reading the runtime).** Per-layer state evolves in row order within a layer, as in sequential decode. The `shared_attn` state published by the source layers (2, 8, 14, 20, index-only 24, 28, 32, 36) is cross-layer and per token, so it is kept per row and installed before each row's layer call. The Engram prefetch holds one token's reads (`_engram_decode_prefetch[layer]`), so each row's reads are issued with the shipped function and installed before its Engram layers (1, 14). The rollback state after row r exists only between rows r and r + 1 of a layer and is captured there.
+
+**Built.** `src/cachalot/model/verify_forward.py`: `verify_rows` (with `decode_token`'s hotlist, GPU-lock and wired-fit guards) and `verify_rows_impl`, returning per-row logits, hidden, DSpark hidden (layers 37-39) and a `spec_rollback` checkpoint.
+
+**Measured.** `tests/test_verify_forward.py`, 11 cases, the shipped `_decode_token_impl` as reference on a stand-in runtime (real state classes and `compressor_forward`; helpers for each layer type with the real mutation and read rules; Engram through prefetch futures): starts 0, 5, 130, 131, 200, 255 with K 3, 5, 4, 8, 2, 1, every row's logits, hidden and DSpark hidden and every state array afterwards bit-identical; rollback at every accepted count continues bit-identically for 140 positions; without per-row shared state the logits differ (control); a verify that would pass max_seq_len is refused.
+
+**Correction.** DeepSeek has 40 decoder layers; the per-row prices in 0.88.0-0.91.0 multiplied per-layer costs by 43 (about 7 % high; `m` central ~10 ms).
+
+**Version 2 (designed, record section 4).** Multi-row reuse layers (hc, norms, FP8 projections, sparse attention, wo_a via MLX, hc post) and a multi-row MoE (one router launch and one sync for all rows, `get_many` per row in row order, each distinct expert once on its rows via MLX multi-row qmm, per-row route-order sums, shared expert through `fp8_linear_rows`), tested on one synthetic layer with a fake store against `compressed_reuse_block_decode`; then source and index-source layers.
+
+**Shipped.** The module and tests; nothing in the server calls it. No default or numerics changed. **Next:** version 2. **Needs Hamed:** S1e's go once version 2 runs.
 
 ### 18.290 S1d: DSpark acceptance on 1017 under budget 0 (0.91.1) — 2026-11-29
 

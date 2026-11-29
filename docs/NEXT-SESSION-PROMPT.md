@@ -1,11 +1,12 @@
-# Next-session prompt — **v336**, written 2026-11-29
+# Next-session prompt — **v337**, written 2026-11-29
 
 **This is the file to paste.** `docs/NEXT-SESSION-PROMPT.md` is always current; superseded ones live in
 `docs/next-session-prompts/`.
 
 | version | written | produced by | what changed |
 |---|---|---|---|
-| **v336** | 2026-11-29 | Hamed: "Yes, run S1d" | **0.91.1: DSpark on 1017 under budget 0: 2.85 tokens a round at depth 4 greedy, 2.89 at 0.6 (P5 held, P6 beaten, kill rule not fired); priced 1.61-1.69x at m 10.5 before the host. `dspark_acceptance.py` gains `--decode-miss-budget`, `--target-temperatures`.** §18.290 |
+| **v337** | 2026-11-29 | Hamed: "Yes, build it" | **0.92.0: verify forward version 1 (`verify_forward.verify_rows`): layer-major K rows on the shipped one-row helpers with per-row shared state, Engram prefetch and rollback capture; bit-identical to the shipped `_decode_token_impl` on a stand-in (11 cases); not faster by design. Version 2 designed. Correction: 40 layers, not 43.** §18.291 |
+| v336 | 2026-11-29 | Hamed: "Yes, run S1d" | **0.91.1: DSpark on 1017 under budget 0: 2.85 tokens a round at depth 4 greedy, 2.89 at 0.6 (P5 held, P6 beaten, kill rule not fired); priced 1.61-1.69x at m 10.5 before the host. `dspark_acceptance.py` gains `--decode-miss-budget`, `--target-temperatures`.** §18.290 |
 | v335 | 2026-11-29 | Hamed: "Use MLX multi-row" | **0.91.0: MLX multi-row allowed for the verify's routed experts and wo_a (Hamed). Rows kernels for hc_pre_norm, rms_norm, hc_post, router: bit-identical, +0.06-0.07 ms a verified row. Experts via multi-row qmm +4.2-6.7 ms a row by overlap. `m` ~10.5 ms (7.8-13.1): D2 ~1.45-1.69x at p 0.72 before the host.** §18.289 |
 | v334 | 2026-11-29 | Hamed: "Yes, go ahead" | **0.90.0: S1b part 2. MLX multi-row qmm and wo_a matmul are not row-exact; rows kernels for the head and hc mixes are (8 cases). Streamed: a verified row ~15-17 ms today, ~12-14 with rows glue; routed experts 5.5-7.2 the largest term; D2 ~1.37-1.55x at p 0.72 before the host's graph cost.** §18.288 |
 | v333 | 2026-11-29 | Hamed: "Run F1 test now", then "check the memory" | **0.89.0: F1 on 1017 (20 GiB, exact, ABBA x3): bit-identical in ids and logits, not faster (on - off +0.5 to +5.3 ms); 0.88.0's gain was cached weights; closed, knob off. Streamed re-price: the verify's attention projections +1.5-1.7 ms a verified row. New rule: price bandwidth-bound kernels with distinct weight copies.** §18.287 |
@@ -297,6 +298,10 @@
 | v47 | 2026-09-25 | Hamed asked for the v44-v46 levers planned, built, measured and documented | **0.18.0: GLM prefill 60 to 90 tok/s, bit-identical (a store path that never evicts, plus the next layer read early), GLM's missing MLX buffer-cache cap added, GLM disk snapshots (a restart reuses the system block). DeepSeek: an `iostat` trace shows prefill is not read-bound on either drive; the lookahead A/B drowned in a 124-to-200 s drift across back-to-back prefills.** §17.1, §15.13 |
 | v46 | 2026-09-25 | Hamed asked for GLM-5.3-Flash on Cachalot | 0.17.0: GLM through `serve-glm.sh` / `chat-glm.sh`. §17 |
 | v45 | 2026-09-24 | same as v47, one day earlier | 0.16.0: disk snapshot store by last use; lookahead and local compression closed. §15.12 |
+
+## First jobs (v337): verify forward version 2
+
+Read HANDOFF 18.291, `docs/D2-BUDGET0-RECORD.md` (version 1 and the version 2 design), `src/cachalot/model/verify_forward.py`, `block_compressed_reuse.py`, `attention_compressed.compressed_attention_decode_reuse`, `attention_qkv_fusion.fused_qr_kv_linear`, `moe_layer_metal.moe_layer_forward`, `resident_store.get_many`. **New in 0.92.0:** version 1 is exact on the stand-in; it is the reference. **First (LIGHT):** version 2 for the 30 reuse layers: a multi-row reuse block (the rows kernels for hc, norms, FP8 projections, sparse attention and the router; wo_a and the routed experts through MLX multi-row; RoPE and the FP8 KV round trip per row) and a multi-row MoE (one router launch and one host sync for all rows, `get_many` per row in row order with each row's budget-0 drops, distinct experts once on their rows, per-row route-order sums, shared expert via `fp8_linear_rows`), plugged into `verify_rows_impl` for reuse layers only. Test one synthetic reuse layer at real shapes with a fake all-resident store against `compressed_reuse_block_decode` per row (bit-identical except MLX multi-row parts; exact when each expert has one row). **Then (MODEL, Hamed's go):** S1e with version 1 as the logits reference. **Rules kept:** v336's.
 
 ## First jobs (v336): build the verify forward, then S1e
 

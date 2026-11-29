@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.92.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.92.0)" and section 18.291; `docs/D2-BUDGET0-RECORD.md` (the verify forward). A new module, not wired into the server; no default or numerics changed.
+
+### Added
+- `cachalot.model.verify_forward`: `verify_rows(rt, token_ids)`, a decode-shaped speculative verify that runs K consecutive positions through DeepSeek's 40 layers layer by layer. Version 1 runs each row through the shipped one-row layer helpers, keeping the cross-layer shared attention state and the Engram prefetch per row and capturing the rollback state where it exists; it is exact and, by design, not faster. Version 2 (multi-row reuse layers and MoE) is designed in the record.
+- `tests/test_verify_forward.py`: 11 cases on a stand-in runtime against the shipped `_decode_token_impl`: every row's logits, hidden and DSpark hidden, and the state after the verify, bit-identical to sequential decode at six chunk starts and K 1-8; rollback after a verify continues bit-identically to plain decode at every accepted count; a control without per-row shared state fails.
+
+### Fixed
+- The record's per-row prices multiplied by 43 layers; DeepSeek has 40, so they were about 7 % high.
+
 ## 0.91.1 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.91.1)" and section 18.290; `docs/D2-BUDGET0-RECORD.md` S1d. Measurement and instrument options; no runtime code or default changed.

@@ -306,6 +306,8 @@ The same configuration as a benchmark, with a colder working set than a conversa
 token (5.90 tok/s)** at an 83.5 % hit rate, reading 627 MiB per token, drive busy 55 % of decode,
 reproducible to ±0.3 %.
 
+**0.92.0 (2026-11-29): the verify forward, version 1.** A layer-major K-row verify that is bit-identical to sequential decode on a stand-in runtime (logits, state, and rollback); the multi-row version 2 is designed (HANDOFF 18.291).
+
 **0.91.1 (2026-11-29): DSpark acceptance measured on 1017.** Under the shipped budget 0 the draft gives 2.85 tokens a verify round at depth 4 greedy and 2.89 at temperature 0.6; speculation prices at about 1.61-1.69x before the host's cost (HANDOFF 18.290).
 
 **0.91.0 (2026-11-29): verify glue in one launch per layer.** Hamed chose MLX multi-row kernels for the verify's routed experts and wo_a; rows kernels for the remaining glue are bit-identical and nearly free; a verified row now prices at ~10.5 ms (7.8-13.1), D2 ~1.45-1.69x before the host's cost (HANDOFF 18.289).

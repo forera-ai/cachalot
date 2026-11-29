@@ -191,6 +191,8 @@ S1c done in 0.87.0: rollback after a verify, bit-identical continuation against 
 
 S1b part 1 done in 0.88.0: a row-exact R-row FP8 GEMV (fp16 activations, exact for E4M3 values), 49 bit-identity cases; the attention projections add ~1.9-2.4 ms a verified row. Design fork for Hamed: MLX's multi-row kernels for wo_a and the routed experts are cheaper but not row-exact.
 
+Verify forward version 1 in 0.92.0: the layer-major K-row orchestration (per-row shared state, Engram prefetch, rollback capture), bit-identical to the shipped sequential decode on a stand-in runtime (11 cases); not faster by design. Version 2 (multi-row reuse layers and MoE) is designed in the record.
+
 S1d done in 0.91.1: DSpark on 1017 under budget 0 accepts 2.85 tokens a round at depth 4 greedy and 2.89 at 0.6 (P5 held, P6 beaten, kill rule not fired); priced 1.61-1.69x at m 10.5 before the host.
 
 S1b part 3 done in 0.91.0 (Hamed: "Use MLX multi-row" for the routed experts and wo_a): rows kernels for the remaining glue (bit-identical, +0.06-0.07 ms a verified row); `m` ~7.8-13.1 ms, central ~10.5; D2 ~1.45-1.69x at p 0.72 before the host.

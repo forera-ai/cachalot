@@ -274,6 +274,45 @@ not lower acceptance on these prompts (within noise of greedy). Kill rule (under
 `B / ((B + m d + draft) / T(d))` with T(d) from the greedy column: at m 10.5 (central) **1.61-1.69x at d 3-4**; at m 13.1
 1.53-1.58x; at m 7.8 1.71-1.82x. Best depth 3-4 (K 4-5 rows) at every m. Still before the host's graph cost (S1e).
 
+### The verify forward, version 1, 2026-11-29 (0.92.0): the layer-major orchestration, exact
+
+`src/cachalot/model/verify_forward.py`: `verify_rows(rt, token_ids)` (under `decode_token`'s guards) and
+`verify_rows_impl`. K tokens at positions p0 .. p0 + K - 1 go through the 40 layers layer by layer, every row through the
+shipped one-row helpers (`_decode_layer0`, `_decode_sliding`, `_decode_source`, `_decode_index_source`, `_decode_reuse`,
+`_apply_engram`, `final_logits_decode`). Version 1 reads every weight once per row, so it is not faster; it fixes the
+orchestration version 2 keeps:
+
+* per-layer state (rings, compressor, compressed and index-K caches) evolves in row order within each layer, as in
+  sequential decode;
+* the cross-layer `shared_attn` state is kept per row and installed before each of the row's layer calls (otherwise the last
+  row's publication reaches earlier rows' consumer layers);
+* each row's Engram reads are issued by the shipped `_start_decode_engram_prefetch` and installed before its Engram layers;
+* the rollback state after row r (compressor copies, compressed-cache references, the row's shared state) is captured in
+  the layer where it exists, so `spec_rollback.rollback(rt, result.checkpoint, accepted)` applies unchanged;
+* the DSpark target hidden state (layers 37-39) is captured per row for the draft's `observe`.
+
+**Tested (measured, `tests/test_verify_forward.py`, 11 cases).** The reference is the shipped
+`TextDecodeRuntime._decode_token_impl`, called on a stand-in runtime with the real state classes and `compressor_forward` and
+helpers for every DeepSeek layer type that follow the real blocks' mutation and read rules. For chunk starts 0, 5, 130, 131,
+200, 255 and K 1-8: every row's logits, hidden and DSpark hidden are bit-identical to sequential decode, and every piece of
+state after the verify too. Rollback after a verify with the first rejected row carrying a wrong token, at every accepted
+count, continues bit-identically to plain decode for 140 positions. A control without the per-row shared state fails.
+
+**Correction.** DeepSeek has 40 decoder layers (`N_LAYERS = 40`); the per-row prices above multiplied the per-layer costs by
+43, so the attention, projection, shared-expert and glue figures are about 7 % high (`m` central ~10 ms instead of ~10.5).
+
+**Version 2, the design (not built).** A hybrid driver: layer types with a multi-row implementation run it, the rest stay on
+version 1's per-row path. First the 30 reuse layers: hc mixes (`hc_mixes_rows`), hc pre-norm (`hc_pre_norm_rows`), the fused
+q/kv FP8 projection, q norm, wq_b and wo_b (`fp8_linear_rows`, `rms_norm_rows`), RoPE and the FP8 KV round trip per row, the ring
+written for all rows with a pre-write snapshot, sparse attention (`sparse_attention_decode_rows`, each row's own top-k from its
+shared state, the latest compressed cache read within each row's bound), wo_a through MLX with R columns, hc post
+(`hc_post_rows`); then the MoE: one router launch (`route_topk_rows`) and one host sync for all rows, `get_many` per row in row
+order (each row's budget-0 drops and rescaling as today, next-layer predictions per row), every distinct expert run once on the
+rows that chose it (MLX multi-row qmm), each row's expert outputs summed in its own route order, the shared expert through
+`fp8_linear_rows`. Test: one reuse layer on synthetic weights at the real shapes with a fake all-resident store, against
+`compressed_reuse_block_decode` per row: bit-identical except where MLX multi-row runs (a tolerance there, exact when each
+expert has one row). Then the source and index-source layers.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.
