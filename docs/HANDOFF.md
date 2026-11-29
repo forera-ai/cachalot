@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.90.0): S1b part 2: a verified row prices at ~15-17 ms today, ~12-14 ms with rows glue
+>
+> Section 18.288, `docs/D2-BUDGET0-RECORD.md` S1b part 2. Hamed: "Yes, go ahead". MLX's multi-row `quantized_matmul` and grouped `mx.matmul` are not row-exact, so a row-exact verify calls them per row. Built `decode_rows_metal` (head GEMV and hc mixes for 1-8 rows, bit-identical, 8 cases). Streamed: head +0-0.2 ms a verified row, hc mixes +0.05-0.1, other glue +3.8 (no rows kernel yet), routed experts +5.5-7.2 row-exact. Assembled with S1a/S1b part 1: ~15-17 ms a verified row, ~12-14 with rows glue; D2 ~1.37-1.55x at p 0.72 before the host's graph cost (unpriced, S1e). **Next:** rows kernels for hc_pre_norm, hc_post, rms_norm and the router (LIGHT), then S1d/S1e (MODEL). **Needs Hamed:** the row-exact question; S1d, S1e.
+
 > ## Start here (2026-11-29, 0.89.0): F1 run on the real model: bit-identical, not faster; closed
 >
 > Section 18.287. Hamed: "Run F1 test now", then (after a memory stop) "check the memory". `CACHALOT_FP8_GEMV_F16ACT` (default off) in one process on 1017, exact, 20 GiB, warm pass + three ABBA blocks of 16 tokens: all 13 passes identical in ids and logits; on - off +5.3 / +0.5 / +2.0 ms a token (off mean 93.6). 0.88.0's -2.5 ms came from weights re-read in cache; with 40 streamed copies the kernel gain is -1 to -9 % a launch (~-0.65 ms a token), and the wiring adds a dispatch per GEMV. F1 closed, knob stays off. The verify's attention projections re-priced streamed: +1.5-1.7 ms a verified row. **Next (LIGHT):** head, router and routed-expert rows prices, streamed. **Needs Hamed:** row-exact or MLX multi-row for wo_a and the routed experts; S1d, S1e.
@@ -9666,6 +9670,20 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.288 S1b part 2: head, glue and routed experts at R rows, streamed (0.90.0) — 2026-11-29
+
+**Goal.** Hamed: "Yes, go ahead" (0.89.0's closing question): streamed R-row prices for the head GEMV, the router, the hyper-connection and norm glue and the routed experts.
+
+**Measured first.** MLX's `quantized_matmul` (2-bit g128, 2304 x 5120 and 5120 x 2304) at M 2-16 and the grouped wo_a `mx.matmul` at R 2-8 do not give each row the one-row bits (2 chance matches in 20 cells): a row-exact verify calls them once per row.
+
+**Built.** `src/cachalot/model/decode_rows_metal.py`: `bf16_gemv_f32_rows` (head, R accumulators, 1.32 GB read once) and `hc_mixes_rows` (one threadgroup per row, the one-row body with the row's arrays offset). `tests/test_decode_rows_metal.py`: 8 cases bit-identical to `bf16_gemv_f32` and `hc_mixes_1d`.
+
+**Measured (`benchmarks/micro_glue_rows_stream.py`, synthetic, streamed, two runs, load 3-4).** Head one row 1.68-1.77 ms, rows kernel 1.70-1.76 at R 3 and 2.34-2.39 at R 5. hc mixes one row 0.024 ms, rows kernel 0.020-0.025 flat to R 5. hc_pre_norm 0.013, hc_post 0.014, rms_norm 0.011, router 0.023 ms a launch (3.8 ms a verified row while they run per row). Routed expert one row 0.026-0.030 ms streamed, 0.016-0.024 ms repeated at once on the same expert: 5.5-7.2 ms a verified row row-exact for an overlap of 0-0.5.
+
+**Reading.** `m` ~15-17 ms a verified row with today's per-row glue, ~12-14 ms with rows kernels for it (derived; compressor, indexer, Engram and small ops bounded at ~2.3). D2 at p 0.72 then prices at ~1.37-1.55x at K 3-4; the routed experts (5.5-7.2) are the largest term, and the host's graph building (one set of nodes per row for every op without a rows kernel) is the largest unpriced risk. LEDGER DS-VERIFY-M-PARTS, DS-MLX-ROW-EXACT.
+
+**Shipped.** The module, tests and benchmark; nothing calls them. No default or numerics changed. **Next:** rows kernels for hc_pre_norm, hc_post, rms_norm and the router (LIGHT, the same pattern as hc mixes), then S1d and S1e. **Needs Hamed:** the row-exact question (it decides 5.5-7.2 against ~3-6 ms of routed experts and ~2.4 against ~0.8 ms of wo_a); S1d, S1e.
 
 ### 18.287 F1 on the real model: bit-identical, not faster; S1b re-priced with streamed weights (0.89.0) — 2026-11-29
 

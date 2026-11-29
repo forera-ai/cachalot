@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.90.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.90.0)" and section 18.288; `docs/D2-BUDGET0-RECORD.md` S1b part 2. A new kernel module, not wired; no default or numerics changed.
+
+### Added
+- `cachalot.model.decode_rows_metal`: a multi-row BF16 head GEMV (the 1.32 GB head read once for 1-8 rows) and multi-row hyper-connection mixes (one launch for all rows), each row bit-identical to the shipped one-row kernel (`tests/test_decode_rows_metal.py`, 8 cases).
+- `benchmarks/micro_glue_rows_stream.py`: streamed prices of the head, hyper-connection and norm glue, router and routed experts for a verified row.
+
+### Measured, not shipped
+- MLX's multi-row `quantized_matmul` (2-bit g128) and grouped `mx.matmul` (wo_a) do not reproduce the one-row bits, so a row-exact verify calls them once per row.
+- Per verified row (synthetic, streamed): head 0-0.2 ms and hc mixes 0.05-0.1 ms with the rows kernels; the other glue 3.8 ms while it runs once per row; routed experts 5.5-7.2 ms row-exact. With S1a and the earlier projections, about 15-17 ms a verified row today and 12-14 ms once the glue has rows kernels: D2 roughly 1.37-1.55x at acceptance 0.72, before the host's graph cost.
+
 ## 0.89.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.89.0)" and section 18.287; Lab brief `docs/lab/briefs/2026-11-29-runtime-0.89.0.md`. One knob added, default off and closed; no default or numerics changed.

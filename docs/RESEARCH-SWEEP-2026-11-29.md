@@ -191,6 +191,8 @@ S1c done in 0.87.0: rollback after a verify, bit-identical continuation against 
 
 S1b part 1 done in 0.88.0: a row-exact R-row FP8 GEMV (fp16 activations, exact for E4M3 values), 49 bit-identity cases; the attention projections add ~1.9-2.4 ms a verified row. Design fork for Hamed: MLX's multi-row kernels for wo_a and the routed experts are cheaper but not row-exact.
 
+S1b part 2 done in 0.90.0: rows kernels for the head and hc mixes (bit-identical); `m` assembled at ~15-17 ms a verified row today, ~12-14 with rows glue, routed experts the largest term (5.5-7.2 row-exact); D2 still ~1.37-1.55x at p 0.72 before the host's graph cost, which only S1e can measure.
+
 **Lever F1: closed in 0.89.0.** On the real 1017 model (ABBA x3, one process) it was bit-identical and not faster (on - off +0.5 to +5.3 ms); streamed synthetic weights shrink its kernel gain to ~-0.65 ms a token, and the wiring adds a dispatch per GEMV. The cached chain below over-stated it. Original entry: **the fp16-activation FP8 GEMV in ordinary one-row decode.** Bit-identical at kernel level (49 cases); -2.5 ms a token over the 223 decode FP8 GEMVs on synthetic chained launches (10.8-11.1 against 8.2-8.6 ms, -13 to -32 % a launch). Wiring it is a small bit-identical change; the claim needs a real-token A/B (MODEL, ~20-30 min with `guarded_run.sh` and a bit-identity check of the decoded ids).
 
 **Order while the machine is busy:** S1a, S1c, S1b, then the S2 code read; the MODEL steps wait for Hamed's go with an

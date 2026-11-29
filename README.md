@@ -306,6 +306,8 @@ The same configuration as a benchmark, with a colder working set than a conversa
 token (5.90 tok/s)** at an 83.5 % hit rate, reading 627 MiB per token, drive busy 55 % of decode,
 reproducible to ±0.3 %.
 
+**0.90.0 (2026-11-29): the verify's cost assembled.** Rows kernels for the head and hyper-connection mixes (bit-identical); a verified row prices at ~15-17 ms today and ~12-14 ms with rows kernels for the remaining glue, the routed experts the largest part (HANDOFF 18.288).
+
 **0.89.0 (2026-11-29): F1 checked on the real model and closed.** The fp16-activation FP8 GEMV is bit-identical on 1017 but not faster on a real token; 0.88.0's synthetic gain came from cached weights. With streamed weights a verified row's attention projections cost +1.5-1.7 ms (HANDOFF 18.287).
 
 **0.88.0 (2026-11-29): multi-row FP8 projections.** A row-exact FP8 GEMV for 1-8 rows (each row bit-identical to the shipped kernel); a verified row adds ~2 ms of attention projections. At one row the same kernel is 13-32 % faster than the shipped one on synthetic weights (-2.5 ms a token, unmeasured on a real token; HANDOFF 18.286).

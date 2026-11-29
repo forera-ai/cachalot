@@ -1,11 +1,12 @@
-# Next-session prompt — **v333**, written 2026-11-29
+# Next-session prompt — **v334**, written 2026-11-29
 
 **This is the file to paste.** `docs/NEXT-SESSION-PROMPT.md` is always current; superseded ones live in
 `docs/next-session-prompts/`.
 
 | version | written | produced by | what changed |
 |---|---|---|---|
-| **v333** | 2026-11-29 | Hamed: "Run F1 test now", then "check the memory" | **0.89.0: F1 on 1017 (20 GiB, exact, ABBA x3): bit-identical in ids and logits, not faster (on - off +0.5 to +5.3 ms); 0.88.0's gain was cached weights; closed, knob off. Streamed re-price: the verify's attention projections +1.5-1.7 ms a verified row. New rule: price bandwidth-bound kernels with distinct weight copies.** §18.287 |
+| **v334** | 2026-11-29 | Hamed: "Yes, go ahead" | **0.90.0: S1b part 2. MLX multi-row qmm and wo_a matmul are not row-exact; rows kernels for the head and hc mixes are (8 cases). Streamed: a verified row ~15-17 ms today, ~12-14 with rows glue; routed experts 5.5-7.2 the largest term; D2 ~1.37-1.55x at p 0.72 before the host's graph cost.** §18.288 |
+| v333 | 2026-11-29 | Hamed: "Run F1 test now", then "check the memory" | **0.89.0: F1 on 1017 (20 GiB, exact, ABBA x3): bit-identical in ids and logits, not faster (on - off +0.5 to +5.3 ms); 0.88.0's gain was cached weights; closed, knob off. Streamed re-price: the verify's attention projections +1.5-1.7 ms a verified row. New rule: price bandwidth-bound kernels with distinct weight copies.** §18.287 |
 | v332 | 2026-11-29 | Hamed: "Yes, start S1b" | **0.88.0: S1b part 1. A row-exact R-row FP8 GEMV (fp16 activations exact for E4M3; 49 cases bit-identical); a layer's attention projections at R 5 cost 0.39-0.41 ms against 1.15-1.20 for five one-row passes (+1.9-2.4 ms a verified row). At one row it is 13-32 % faster than the shipped GEMV (-2.5 ms a token, synthetic): lever F1. Design fork for Hamed: MLX multi-row kernels (wo_a, experts) are not row-exact.** §18.286 |
 | v331 | 2026-11-29 | Hamed: "Yes, start S1c" | **0.87.0: S1c built. `spec_rollback` (ring snapshot restore, compressor copy after the last accepted row, references for functional state, indexer K left by the read bound) gives continuations bit-identical to plain decode at every rejection index on a stand-in runtime (24 cases); ~0.9 ms a round; not wired.** §18.285 |
 | v330 | 2026-11-29 | Hamed: "Yes, start S1a" | **0.86.0: S1a built. `sparse_attn_rows_metal.sparse_attention_decode_rows` attends for 1-8 positions in one launch with the KV read in place; 29 test cases bit-identical row by row to the one-row kernel; +0.031-0.032 ms a layer per extra row (~1.3 ms a verified row); not wired.** §18.284 |
@@ -294,6 +295,10 @@
 | v47 | 2026-09-25 | Hamed asked for the v44-v46 levers planned, built, measured and documented | **0.18.0: GLM prefill 60 to 90 tok/s, bit-identical (a store path that never evicts, plus the next layer read early), GLM's missing MLX buffer-cache cap added, GLM disk snapshots (a restart reuses the system block). DeepSeek: an `iostat` trace shows prefill is not read-bound on either drive; the lookahead A/B drowned in a 124-to-200 s drift across back-to-back prefills.** §17.1, §15.13 |
 | v46 | 2026-09-25 | Hamed asked for GLM-5.3-Flash on Cachalot | 0.17.0: GLM through `serve-glm.sh` / `chat-glm.sh`. §17 |
 | v45 | 2026-09-24 | same as v47, one day earlier | 0.16.0: disk snapshot store by last use; lookahead and local compression closed. §15.12 |
+
+## First jobs (v334): rows glue, then the model steps
+
+Read HANDOFF 18.288, `docs/D2-BUDGET0-RECORD.md` S1b part 2, `src/cachalot/model/decode_rows_metal.py`. **New in 0.90.0:** the verify's cost is assembled at ~15-17 ms a verified row (~12-14 with rows glue). **First (LIGHT):** rows kernels (one threadgroup per row, `hc_mixes_rows`' pattern) for `hc_pre_norm_1d`, `hc_post_1d`, `rms_norm_1d` and `route_topk_fused`, each tested bit-identical, and their streamed price added to `micro_glue_rows_stream.py`. **Then ask Hamed once:** the row-exact question (routed experts 5.5-7.2 against ~3-6 ms, wo_a ~2.4 against ~0.8 ms a verified row) and a go for S1d (acceptance on 1017, ~45-60 min) and S1e (the verify in-process with a routing trace, ~1-1.5 h, the measurement that prices the host). **Rules kept:** v333's.
 
 ## First jobs (v333): S1b continues with streamed prices
 

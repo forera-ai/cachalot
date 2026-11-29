@@ -183,6 +183,37 @@ kernel streamed: w13 0.047 / 0.050 / 0.067 ms and w2 0.033 / 0.038-0.041 / 0.051
 **`m` so far (derived):** attention ~1.3 + projections ~1.5-1.7 + shared expert ~0.6-0.8 (43 x (w13 + w2) extra a row at R 5)
 = ~3.4-3.8 ms a verified row; routed experts, router, hyper-connections, norms, head and Engram not yet priced.
 
+### S1b, part 2, 2026-11-29 (0.90.0): head, glue and routed experts, streamed
+
+**Row exactness of MLX's kernels (measured).** `mx.quantized_matmul` (2-bit g128, both expert shapes) at M = 2-16 rows and the
+grouped BF16 `mx.matmul` of wo_a at R = 2-8 columns do not give each row the one-row call's bits (two chance matches out of
+20 cells). A row-exact verify must therefore call them once per row; the second call on the same expert or the same layer's
+wo_a may find its weights in the system cache.
+
+**Built.** `src/cachalot/model/decode_rows_metal.py`: `bf16_gemv_f32_rows` (the head GEMV with R accumulators, the 1.32 GB
+read once) and `hc_mixes_rows` (the hyper-connection mixes, one threadgroup per row in one launch). Tests
+`tests/test_decode_rows_metal.py`: every row bit-identical to `bf16_gemv_f32` and `hc_mixes_1d` (R 1, 2, 5, 8; 8 cases). Not
+wired.
+
+**Streamed prices (measured, `benchmarks/micro_glue_rows_stream.py`, 40 distinct buffers where weights are read, two runs,
+load 3-4).** Head: one row 1.68-1.77 ms; rows kernel 1.66-1.72 / 1.70-1.76 / 2.34-2.39 ms at R 1 / 3 / 5 (~0-0.17 ms a
+verified row against 1.7 for a call per row). hc mixes: one row 0.024 ms; rows kernel 0.020-0.025 ms flat from R 1 to 5
+(~0.05-0.1 ms a verified row over 86 launches, against 2.0-2.1). Per-row glue still without a rows variant: hc_pre_norm 0.013,
+hc_post 0.014, rms_norm 0.011, router 0.023 ms a launch, **3.8 ms a verified row** (86 + 86 + 43 + 43 launches). Routed experts,
+row-exact one-row calls (three `quantized_matmul`s an expert): 0.026-0.030 ms streamed, 0.016-0.024 ms repeated at once on
+the same expert; **+5.5-7.2 ms a verified row** for an overlap f of 0-0.5 with the block's earlier rows (f unknown without a
+routing trace; MLX's multi-row qmm would cost about 6.3 (1 - f) ms but is not row-exact).
+
+**`m`, assembled (derived, ms a verified row):** sparse attention 1.3 + attention projections 1.5-1.7 + shared expert 0.6-0.8
++ head 0.0-0.2 + hc mixes 0.05-0.1 + other glue 3.8 (0.3-0.5 if rows variants behave like hc mixes, hypothesis) + routed
+experts 5.5-7.2 + compressor, indexer, Engram and small ops (unpriced; 2.3 ms of the token's GPU time today, an upper bound
+of ~2.3 a row) = **~15-17 ms with today's per-row glue, ~12-14 ms with rows glue.** At p = 0.72 that prices D2 at roughly
+1.37-1.45x (m 16) to 1.45-1.55x (m 12) at K 3-4 (section 2's table). The routed experts are now the largest term.
+
+**Not priced and the largest risk:** the host. Today a token builds ~18 ms of graph on the CPU between 44 synchronisations.
+Every op that runs once per row multiplies its share of that; ops with a rows kernel do not. Only the in-process S1e
+measurement says whether the verify is GPU- or CPU-bound.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.
