@@ -1,11 +1,12 @@
-# Next-session prompt — **v329**, written 2026-11-29
+# Next-session prompt — **v330**, written 2026-11-29
 
 **This is the file to paste.** `docs/NEXT-SESSION-PROMPT.md` is always current; superseded ones live in
 `docs/next-session-prompts/`.
 
 | version | written | produced by | what changed |
 |---|---|---|---|
-| **v329** | 2026-11-29 | Hamed: "Do a deep research and check online and available resources ... start by planning and checking that levers" (memory-heavy tests hard while he develops) | **0.85.7, research and planning: D2 (DSpark speculation) reopened for DeepSeek. It was held in 18.56 on exact-path constants; budget 0 (shipped since 0.60.0) drops the misses that held it, and it reprices at 1.45-1.6x (derived; record `docs/D2-BUDGET0-RECORD.md`, nine predictions). Rapid-MLX reports a 30.4-37.0 ms DeepSeek step on an M3 Ultra (all resident) and ~10 ms a verified row. KV concatenations measured on synthetic tensors: 0.7-1.2 ms at 25k. No code or default changed.** §18.283 |
+| **v330** | 2026-11-29 | Hamed: "Yes, start S1a" | **0.86.0: S1a built. `sparse_attn_rows_metal.sparse_attention_decode_rows` attends for 1-8 positions in one launch with the KV read in place; 29 test cases bit-identical row by row to the one-row kernel; +0.031-0.032 ms a layer per extra row (~1.3 ms a verified row); not wired.** §18.284 |
+| v329 | 2026-11-29 | Hamed: "Do a deep research and check online and available resources ... start by planning and checking that levers" (memory-heavy tests hard while he develops) | **0.85.7, research and planning: D2 (DSpark speculation) reopened for DeepSeek. It was held in 18.56 on exact-path constants; budget 0 (shipped since 0.60.0) drops the misses that held it, and it reprices at 1.45-1.6x (derived; record `docs/D2-BUDGET0-RECORD.md`, nine predictions). Rapid-MLX reports a 30.4-37.0 ms DeepSeek step on an M3 Ultra (all resident) and ~10 ms a verified row. KV concatenations measured on synthetic tensors: 0.7-1.2 ms at 25k. No code or default changed.** §18.283 |
 | v328 | 2026-11-17 | Hamed: "Dobe. check the session" (sic) (a live GLM Hermes session on 0.85.5) | **0.85.6, measurement: no prefill in 128-511 tokens, so the 512 threshold is still unchecked live (667 tokens 17.8 s, under 128 tokens 6.8-8.2 s). Cold block 558 s (clean 179-212), 3,115 tokens 156 s, decode 3.7-3.9 then 2.34/1.88 tok/s; swap 5.1 of 6 GiB afterwards: host pressure the hypothesis. C# reply does not compile. Block pins on disk.** §18.282 |
 | v327 | 2026-11-17 | Hamed: "Copy it back" (v326's question) | **0.85.5: `~/GLM-5.3-Flash-bank` copied back from the X10Pro (258 s), 44 of 44 files byte-identical (799 s), marker written; 180 GiB free. `serve-glm.sh` serves it; v325's jobs apply again. No code or default changed.** §18.281 |
 | v326 | 2026-11-17 | Hamed: "Delete it" (the internal GLM bank, after 0.85.3), then "/ca read the prompts and handoffs and continue with remaining tasks" | **0.85.4, documentation only: the internal GLM bank is deleted again (internal free 343 GiB) and no prefix snapshot exists, so `serve-glm.sh` serves the X10Pro copy: about 1 tok/s and a cold block of about 20 min (18.271, derived). The live 512 check, a G5 rerun and G4 were priced on the internal drive and need the bank back first (about 18 min). No code, default or measurement changed.** §18.280 |
@@ -290,6 +291,10 @@
 | v47 | 2026-09-25 | Hamed asked for the v44-v46 levers planned, built, measured and documented | **0.18.0: GLM prefill 60 to 90 tok/s, bit-identical (a store path that never evicts, plus the next layer read early), GLM's missing MLX buffer-cache cap added, GLM disk snapshots (a restart reuses the system block). DeepSeek: an `iostat` trace shows prefill is not read-bound on either drive; the lookahead A/B drowned in a 124-to-200 s drift across back-to-back prefills.** §17.1, §15.13 |
 | v46 | 2026-09-25 | Hamed asked for GLM-5.3-Flash on Cachalot | 0.17.0: GLM through `serve-glm.sh` / `chat-glm.sh`. §17 |
 | v45 | 2026-09-24 | same as v47, one day earlier | 0.16.0: disk snapshot store by last use; lookahead and local compression closed. §15.12 |
+
+## First jobs (v330): D2 under budget 0, S1c next
+
+Read v329's jobs below, `docs/D2-BUDGET0-RECORD.md` section 4, HANDOFF 18.284, `src/cachalot/model/sparse_attn_rows_metal.py`. **New in 0.86.0:** S1a is done (P1 held, P2 at the edge): the multi-row attention kernel is bit-identical row by row and adds ~0.032 ms a layer per row. **First (LIGHT):** S1c, the rollback of the window ring (restore the rejected rows' slots from the `window_snapshot` taken before the verify) and of the compressed state (compressor buffers, indexer KV, published `topk_idxs`, `compress_len`), with a fake-cache test that injects a rejection at every index past the 128 window and requires the state after rollback plus the next decode to equal plain sequential decode (P9). Read how `TextDecodeRuntime` holds `windows`, `shared_attn` and the compressor state first (codebase-memory, then source). Then S1b. MODEL steps unchanged (S1d, S1e need Hamed's go with the estimates). **Rules kept:** v329's.
 
 ## First jobs (v329): D2 under budget 0, LIGHT steps first
 

@@ -306,6 +306,8 @@ The same configuration as a benchmark, with a colder working set than a conversa
 token (5.90 tok/s)** at an 83.5 % hit rate, reading 627 MiB per token, drive busy 55 % of decode,
 reproducible to ±0.3 %.
 
+**0.86.0 (2026-11-29): the first verify kernel.** A multi-row decode attention kernel that reads the KV in place; every row bit-identical to the one-row kernel, ~0.032 ms a layer per extra row (synthetic, not wired; HANDOFF 18.284).
+
 **0.85.7 (2026-11-29): research sweep.** DSpark speculation for DeepSeek is reopened: it was held on exact-path constants, and under the shipped budget 0 it prices at about 1.45-1.6x (derived, not built; `docs/RESEARCH-SWEEP-2026-11-29.md`, HANDOFF 18.283).
 
 **0.85.6 (2026-11-17): a live GLM session on the internal bank.** Its follow-ups missed the 150-500-token band, so the 512 threshold is still unchecked live; the session ran with the machine swapping (cold block 558 s against about 200, HANDOFF 18.282).
@@ -753,7 +755,7 @@ changing the cache policy or budget.
 
 ## Roadmap
 
-**Next for DeepSeek: speculative decoding under budget 0** ([`docs/D2-BUDGET0-RECORD.md`](docs/D2-BUDGET0-RECORD.md)): a multi-row decode attention kernel and a row-exact verify built and tested without the model first, then acceptance on the 1017 checkpoint and the verify cost in-process (0.85.7).
+**Next for DeepSeek: speculative decoding under budget 0** ([`docs/D2-BUDGET0-RECORD.md`](docs/D2-BUDGET0-RECORD.md)): a multi-row decode attention kernel and a row-exact verify built and tested without the model first, then acceptance on the 1017 checkpoint and the verify cost in-process (0.85.7); the attention kernel is built and bit-identical (0.86.0), rollback and the verify forward are next.
 
 **Next: GLM-5.3-Flash speed** ([`docs/GLM-SPEED-LANE.md`](docs/GLM-SPEED-LANE.md)): the bank move and in-block snapshot pins are done, and short-prefill reads are measured and the read-ahead now starts at 512 tokens (0.83.1-0.84.0); a predicted-set read-ahead was built and closed at a few percent (0.85.0-0.85.1); a larger expert budget is priced (56 GiB, about -10 to -13 % a token) and parked until a restarted, Terminal-only session (0.85.2); decode budget 1 was tested blind and not adopted, it corrupts tokens (0.85.3); the internal bank was deleted for space and copied back (0.85.4-0.85.5); a live session ran with the machine swapping and missed the 150-500-token band (0.85.6); next is that check again after a purge.
 

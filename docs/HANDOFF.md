@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.86.0): S1a built: the multi-row in-place decode attention kernel is bit-identical row by row
+>
+> Section 18.284, `docs/D2-BUDGET0-RECORD.md` section 4. Hamed: "Yes, start S1a". `cachalot.model.sparse_attn_rows_metal.sparse_attention_decode_rows` attends for 1-8 consecutive positions in one launch, reading the ring, a pre-write snapshot of slots a later row overwrites, and the compressed KV in place. 29 cases, every row bit-identical to the shipped one-row kernel (P1 held). +0.031-0.032 ms a layer per extra row at 2k-64k, ~1.3 ms a verified row over 40 layers (P2 at the edge of its interval, far under the falsifier); one row in place 0.049 ms against the shipped 0.046 / 0.067 / 0.118 ms at 2k / 25k / 64k. Synthetic tensors, no model load, not wired. **Next (LIGHT):** S1c rollback with an injected-rejection test, then S1b. **Needs Hamed:** unchanged (S1d, S1e).
+
 > ## Start here (2026-11-29, 0.85.7): research sweep; D2 (DSpark speculation) reopened under budget 0, priced 1.45-1.6x
 >
 > Section 18.283, `docs/RESEARCH-SWEEP-2026-11-29.md`, record `docs/D2-BUDGET0-RECORD.md`. Hamed asked for an online sweep and for the levers to be planned with memory-light work first. Two findings. (1) Rapid-MLX (Apache-2.0) reports a 30.4-37.0 ms target-only DeepSeek V4.1 step on an M3 Ultra (256 GB, all weights resident) against our 76.7-78.0 ms floor, ~10 ms per extra verified row, and a 1-8-row fused decode attention kernel whose verify rows are bit-identical to its one-row kernel. (2) D2 was held in 18.56 on exact-path constants (28 misses a token paid at every verify width); budget 0, shipped since 0.60.0, drops those misses, and D2 was never re-priced: from recorded constants plus Rapid-MLX's verify cost it is 1.45-1.6x at acceptance 0.72 (derived), and it clears the 10 % stop rule up to ~30 ms a row. The 1017 checkpoint carries the DSpark draft (2,401 `mtp.*` tensors). Measured (LIGHT, synthetic): the per-token KV concatenations in 30 reuse layers cost 0.7-1.2 ms at 25k and 2.2-2.6 at 64k, folded into D2's kernel. MLX 0.32.5 (2026-11-25) has no decode lever. No code or default changed. **First (LIGHT):** S1a, the multi-row in-place decode attention kernel and its exactness tests. **Needs Hamed:** a go, with estimates, for the MODEL steps S1d (acceptance on 1017, ~45-60 min) and S1e (verify cost in-process, ~1-1.5 h).
@@ -9650,6 +9654,20 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.284 S1a: a multi-row in-place sparse-attention kernel, bit-identical row by row (0.86.0) — 2026-11-29
+
+**Goal.** Hamed: "Yes, start S1a" (0.85.7's closing question): the attention kernel of a decode-shaped verify, built and checked without loading the model.
+
+**Baseline.** The shipped one-row path: `compressed_attention_decode_reuse` writes the ring slot by concatenation, concatenates ring and compressed KV into `attention_kv`, and runs `sparse_attention_decode_1d` (DS-KV-CONCAT: the copies cost 0.7-1.2 ms a token at 25k). Predictions P1 (bit-identical) and P2 (0.005-0.03 ms a layer per extra row, falsified above 0.05) were written in 0.85.7.
+
+**Built.** `src/cachalot/model/sparse_attn_rows_metal.py`: one threadgroup per (head, row); an index below the window reads the ring, or the snapshot when a later row of the chunk wrote that slot (i = (idx - p0) mod W, r < i < R); an index at or above it reads the compressed KV in place. The rest of the body is the one-row kernel's, statement for statement; index rows are padded with -1 at the end, which keeps every real key on its thread and adds exact zeros. `window_snapshot` gathers the R slots before the chunk's write; `pad_index_rows` stacks the rows. Refuses more than 8 rows, more rows than the window, head_dim not a multiple of 256.
+
+**Measured.** Tests (`tests/test_sparse_attn_rows_metal.py`, 29 cases): every output row equals the one-row kernel's bits at its position over the concatenated buffer the decode path builds (R 1/2/5/8; starts 1, 5, 120, 125, 300, 1001; from position 0; without compressed rows; ragged top-k at 1,128 keys); a control with the post-write ring as the snapshot changes row 0 and not the last row. Timing (`benchmarks/micro_sparse_attn_rows.py`, three runs, the desktop in use, a GPU warm-up added after the first run showed a ~0.075 ms first cell): +0.031-0.032 ms a layer per extra row at 2k, 25k and 64k; one row 0.049-0.050 against 0.046 / 0.067 / 0.118 ms shipped; eight rows 0.272 against 0.29 / 0.47 / 0.87 ms for the shipped path run eight times.
+
+**Reading.** P1 held; P2 at the edge of its interval and far under the falsifier. Attention costs ~1.3 ms of a verified row's 8-12 ms budget (derived, 40 layers); the remaining marginal cost is in the projections, shared expert, routed experts and hyper-connections (S1b). Used for ordinary one-row decode it would be bit-identical and save ~0.5 ms a token at 25k, ~2 ms at 64k, and lose ~0.1 ms at short context (derived); not wired, it belongs to the verify build.
+
+**Shipped.** The module, its tests and the benchmark; nothing calls the kernel. No default, knob or numerics changed. **Next:** S1c, S1b. **Needs Hamed:** S1d and S1e when the machine can take them.
 
 ### 18.283 Research sweep: D2 reopened under budget 0; Rapid-MLX's DeepSeek decode on our chip (0.85.7) — 2026-11-29
 

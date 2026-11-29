@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.86.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.86.0)" and section 18.284; `docs/D2-BUDGET0-RECORD.md` section 4 (S1a). A new kernel module, not wired into any decode path; no default or numerics changed.
+
+### Added
+- `cachalot.model.sparse_attn_rows_metal`: sparse attention for 1-8 consecutive decode positions in one launch, reading the window ring, a pre-write snapshot of the slots a later row overwrites, and the compressed KV in place (no per-token concatenation). The first piece of a decode-shaped speculative verify (S1a).
+- `tests/test_sparse_attn_rows_metal.py`: 29 cases, each output row bit-identical to the shipped one-row kernel at its position (ring wrap inside a chunk, position 0, no compressed rows, ragged top-k past 1,024 keys), plus a control that catches a wrong snapshot.
+- `benchmarks/micro_sparse_attn_rows.py`: GPU time by row count against the shipped path run once per row.
+
+### Measured, not shipped
+- 0.031-0.032 ms a layer per extra row at 2k, 25k and 64k context (~1.3 ms a verified row over 40 layers); one row in place 0.049-0.050 ms against the shipped 0.046 (2k), 0.067 (25k) and 0.118 ms (64k). Synthetic tensors at the real shapes, desktop in use.
+
 ## 0.85.7 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.85.7)" and section 18.283; `docs/RESEARCH-SWEEP-2026-11-29.md`, `docs/D2-BUDGET0-RECORD.md`. Research and planning; no runtime code or default changed.
