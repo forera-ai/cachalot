@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.88.0): S1b part 1: a row-exact multi-row FP8 GEMV; at one row it is also 13-32 % faster than the shipped one
+>
+> Section 18.286, `docs/D2-BUDGET0-RECORD.md` S1b. Hamed: "Yes, start S1b". Design fork first: a verify through one-row kernels is exact but re-reads every weight per row (no gain); multi-row kernels are row-exact only in Cachalot's own kernels, not MLX's (wo_a, routed experts). Built `fp8_gemv_rows_metal` (R accumulators, weights decoded once, fp16 activations exact for E4M3): 49 cases bit-identical per row. A layer's attention projections at R = 5: 0.39-0.41 ms against 1.15-1.20 for five one-row passes (+1.9-2.4 ms a verified row). Side result: at R = 1 it beats the shipped FP8 GEMV by 13-32 % a launch, -2.5 ms a token over 223 GEMVs (synthetic, chained; lever F1, needs a model A/B). **Next (LIGHT):** the shared expert, head GEMV and router rows kernels, then the routed experts' union. **Needs Hamed:** row-exact or MLX multi-row for wo_a and the routed experts; F1's A/B; S1d, S1e.
+
 > ## Start here (2026-11-29, 0.87.0): S1c built: verify rollback leaves continuations bit-identical to plain decode
 >
 > Section 18.285, `docs/D2-BUDGET0-RECORD.md` S1c. Hamed: "Yes, start S1c". `cachalot.model.spec_rollback` restores the window rings from a pre-verify snapshot and the in-place compressor buffers from a copy after the last accepted row, keeps references for the functional caches and shared state, truncates the lists, and leaves the in-place indexer K caches (every read is bounded by compress_len). On a stand-in runtime built from the real state classes and `compressor_forward`, a rejection at every index of K = 1-8 rows at four chunk starts gives continuations bit-identical to plain decode for a full ring turn (24 cases, P9 held); controls catch a missing ring or compressor restore. ~0.9 ms a round. Not wired. **Next (LIGHT):** S1b, the row-exact verify forward. **Needs Hamed:** unchanged (S1d, S1e; S1e also runs the end-to-end rollback check on the real runtime).
@@ -9658,6 +9662,20 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.286 S1b part 1: the trunk projections at R rows; a faster one-row FP8 GEMV found on the way (0.88.0) — 2026-11-29
+
+**Goal.** Hamed: "Yes, start S1b" (0.87.0's closing question): the verify forward, starting with the price of its weight-streaming ops at R rows on synthetic weights.
+
+**Design fork.** `_decode_token_impl` is a layer loop over per-layer helpers with one host sync per MoE layer. A layer-major verify that runs each row through those one-row helpers is exact by construction (each row repeats sequential decode's operations, with the shared published state switched per row), but it re-reads every weight once per row: no gain. The gain needs kernels that read each weight once for all rows; such a kernel is bit-identical to sequential decode only if each row keeps the one-row kernel's arithmetic order, which is possible in Cachalot's own Metal kernels and not in MLX's (`mx.matmul` for wo_a, `quantized_matmul`/`gather_qmm` for the routed experts).
+
+**Built.** `src/cachalot/model/fp8_gemv_rows_metal.py`: the shipped `_gemv_v2_kernel` with R accumulators, weights decoded once per block, activations as fp16 (exact for E4M3 values, half the activation reads). Three versions measured: a 32-float decode array (R >= 3 cost nearly a full launch per row, consistent with spilled registers), per-row `block_acc` registers, fp16 activations.
+
+**Measured.** `tests/test_fp8_gemv_rows_metal.py`, 49 cases (R 1/2/5/8, six decode shapes, both E4M3 decodes): every row bit-identical to `fp8_linear`, fp32 before the cast too. `benchmarks/micro_trunk_rows.py` (synthetic weights, chained, desktop in use, three runs): extra ms a row wq_a+wkv 0.000-0.005, wq_b 0.005-0.018, wo_b 0.002-0.037 (R 2-8); wo_a via `mx.matmul` 0.054-0.061 at one row, ~0.127 flat from R 2 to 8; a layer's attention projections at R 5 0.39-0.41 ms against 1.15-1.20 (+1.9-2.4 ms a verified row over 43 layers). At R = 1 the kernel is faster than the shipped one: wq_b -30 to -32 %, wo_b -21 to -24 %, shared w13 -19 to -21 %, w2 -21 to -22 %, wq_a+wkv -13 to -14 %, indexer wq_b -2 to -4 %; the 223 decode FP8 GEMVs 10.8-11.1 ms against 8.2-8.6 ms (-2.5 ms a token).
+
+**Reading.** `m` so far ~3.2-3.7 ms a verified row (attention 1.3 + projections 1.9-2.4), inside the 8-12 ms the price assumed; the routed experts, shared expert, router, hyper-connections, head and Engram are not priced yet. The one-row speed-up is likely the activation reads (fp32 at 4 bytes per weight byte in the shipped kernel); on a real token, where every layer's weights stream from DRAM, it may be smaller (unmeasured). LEDGER DS-FP8-ROWS, DS-FP8-F16ACT.
+
+**Shipped.** The module, tests and benchmark; nothing calls them. No default or numerics changed. **Next:** rows kernels for the shared expert, head GEMV and router; the routed experts' union cost. **Needs Hamed:** (1) row-exact or MLX multi-row kernels for wo_a and the routed experts in the verify (output question); (2) a go for lever F1's real-token A/B (wire the fp16-activation kernel into one-row decode, bit-identical; ~20-30 min MODEL); (3) S1d, S1e.
 
 ### 18.285 S1c: rollback after a speculative verify, exact on a stand-in runtime (0.87.0) — 2026-11-29
 

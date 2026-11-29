@@ -306,6 +306,8 @@ The same configuration as a benchmark, with a colder working set than a conversa
 token (5.90 tok/s)** at an 83.5 % hit rate, reading 627 MiB per token, drive busy 55 % of decode,
 reproducible to ±0.3 %.
 
+**0.88.0 (2026-11-29): multi-row FP8 projections.** A row-exact FP8 GEMV for 1-8 rows (each row bit-identical to the shipped kernel); a verified row adds ~2 ms of attention projections. At one row the same kernel is 13-32 % faster than the shipped one on synthetic weights (-2.5 ms a token, unmeasured on a real token; HANDOFF 18.286).
+
 **0.87.0 (2026-11-29): verify rollback.** Rolling back a rejected speculative verify leaves continuations bit-identical to plain decode at every rejection index (stand-in runtime, not wired; HANDOFF 18.285).
 
 **0.86.0 (2026-11-29): the first verify kernel.** A multi-row decode attention kernel that reads the KV in place; every row bit-identical to the one-row kernel, ~0.032 ms a layer per extra row (synthetic, not wired; HANDOFF 18.284).
@@ -757,7 +759,7 @@ changing the cache policy or budget.
 
 ## Roadmap
 
-**Next for DeepSeek: speculative decoding under budget 0** ([`docs/D2-BUDGET0-RECORD.md`](docs/D2-BUDGET0-RECORD.md)): a multi-row decode attention kernel and a row-exact verify built and tested without the model first, then acceptance on the 1017 checkpoint and the verify cost in-process (0.85.7); the attention kernel is built and bit-identical (0.86.0), rollback is built and exact (0.87.0), the verify forward is next.
+**Next for DeepSeek: speculative decoding under budget 0** ([`docs/D2-BUDGET0-RECORD.md`](docs/D2-BUDGET0-RECORD.md)): a multi-row decode attention kernel and a row-exact verify built and tested without the model first, then acceptance on the 1017 checkpoint and the verify cost in-process (0.85.7); the attention kernel is built and bit-identical (0.86.0), rollback is built and exact (0.87.0), the FP8 projections run row-exact at R rows (0.88.0); the experts, head and the verify loop are next.
 
 **Next: GLM-5.3-Flash speed** ([`docs/GLM-SPEED-LANE.md`](docs/GLM-SPEED-LANE.md)): the bank move and in-block snapshot pins are done, and short-prefill reads are measured and the read-ahead now starts at 512 tokens (0.83.1-0.84.0); a predicted-set read-ahead was built and closed at a few percent (0.85.0-0.85.1); a larger expert budget is priced (56 GiB, about -10 to -13 % a token) and parked until a restarted, Terminal-only session (0.85.2); decode budget 1 was tested blind and not adopted, it corrupts tokens (0.85.3); the internal bank was deleted for space and copied back (0.85.4-0.85.5); a live session ran with the machine swapping and missed the 150-500-token band (0.85.6); next is that check again after a purge.
 

@@ -189,6 +189,10 @@ interleaving (after S1, same verify machinery), Tideway/PDScope/SeqMoE (nothing 
 
 S1c done in 0.87.0: rollback after a verify, bit-identical continuation against plain decode on a stand-in runtime at every rejection index (24 cases), ~0.9 ms a round.
 
+S1b part 1 done in 0.88.0: a row-exact R-row FP8 GEMV (fp16 activations, exact for E4M3 values), 49 bit-identity cases; the attention projections add ~1.9-2.4 ms a verified row. Design fork for Hamed: MLX's multi-row kernels for wo_a and the routed experts are cheaper but not row-exact.
+
+**Lever F1 (new, from S1b): the fp16-activation FP8 GEMV in ordinary one-row decode.** Bit-identical at kernel level (49 cases); -2.5 ms a token over the 223 decode FP8 GEMVs on synthetic chained launches (10.8-11.1 against 8.2-8.6 ms, -13 to -32 % a launch). Wiring it is a small bit-identical change; the claim needs a real-token A/B (MODEL, ~20-30 min with `guarded_run.sh` and a bit-identity check of the decoded ids).
+
 **Order while the machine is busy:** S1a, S1c, S1b, then the S2 code read; the MODEL steps wait for Hamed's go with an
 estimate, in the order S1d, S1e, S2's profile.
 

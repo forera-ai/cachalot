@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.88.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.88.0)" and section 18.286; `docs/D2-BUDGET0-RECORD.md` S1b part 1. A new kernel module, not wired; no default or numerics changed.
+
+### Added
+- `cachalot.model.fp8_gemv_rows_metal`: an E4M3 GEMV for 1-8 rows that reads each weight once and keeps the shipped one-row kernel's per-row arithmetic; activations as fp16 (exact for E4M3 values). The FP8 piece of a decode-shaped speculative verify.
+- `tests/test_fp8_gemv_rows_metal.py`: 49 cases at six decode shapes and both E4M3 decodes, every row bit-identical to the shipped `fp8_linear`.
+- `benchmarks/micro_trunk_rows.py`: one layer's attention projections at R rows against the one-row path, and the one-row FP8 GEMV family against the shipped kernel.
+
+### Measured, not shipped
+- At R = 5 the attention projections of a layer take 0.39-0.41 ms against 1.15-1.20 ms for five one-row passes: about +1.9-2.4 ms a verified row over 43 layers (synthetic weights).
+- At one row the new kernel is 13-32 % faster than the shipped FP8 GEMV and bit-identical: -2.5 ms a token over the decode FP8 GEMV family on synthetic chained launches; the effect on a real token is unmeasured (lever F1).
+
 ## 0.87.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.87.0)" and section 18.285; `docs/D2-BUDGET0-RECORD.md` S1c. A new module, not wired into any decode path; no default or numerics changed.

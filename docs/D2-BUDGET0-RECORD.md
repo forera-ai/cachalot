@@ -115,6 +115,49 @@ is P7's question).
 **Next:** S1b, a row-exact verify forward (each layer's rows through today's one-row kernels except the bit-identical
 multi-row attention) and its synthetic timing; it must leave the state in the form `record_row` expects after each row.
 
+### S1b, part 1, 2026-11-29 (0.88.0): the trunk projections at R rows
+
+**Design fork found first.** A verify that runs each row through today's one-row kernels is exact by construction but re-reads
+every weight once per row, so a K-row verify costs about K tokens and buys nothing. The gain needs multi-row kernels that read
+each weight once; they are bit-identical to sequential decode only if every row keeps the one-row kernel's arithmetic order.
+That is possible in Cachalot's own Metal kernels (FP8 GEMVs, sparse attention, shared expert, router, hyper-connections, head
+GEMV) and not for the ops that run on MLX's kernels (`mx.matmul` for the grouped BF16 wo_a, the routed experts'
+`quantized_matmul`/`gather_qmm`), whose one-row and multi-row paths are different kernels.
+
+**Built.** `src/cachalot/model/fp8_gemv_rows_metal.py` (`fp8_gemv_decoded_rows`, `fp8_linear_rows`): the shipped
+`_gemv_v2_kernel`'s thread-to-(row, block) mapping and statements with R accumulators; each weight word is decoded once per
+block and used for every row; activations are quantized by the shipped quantizer on the flattened rows (no 32-value block
+straddles two rows) and passed as fp16, which holds every E4M3 value exactly, so the kernel multiplies the same floats while
+reading half the activation bytes. Not wired. Three versions were measured on the way: a 32-float decode array per block (R
+of 3 or more cost nearly a full one-row launch per extra row, consistent with spilled registers), per-row `block_acc[R]`
+registers (better), then fp16 activations (below).
+
+* **Exactness (measured).** `tests/test_fp8_gemv_rows_metal.py`, 49 cases: R = 1, 2, 5, 8 at six decode shapes (fused
+  wq_a+wkv 1792 x 5120, wq_b 32768 x 1280, wo_b 5120 x 8192, indexer wq_b 4096 x 1280, shared w13 4608 x 5120, w2 5120 x 2304),
+  with both E4M3 decodes (table and arithmetic): every row bit-identical to the shipped `fp8_linear`, and the fp32 outputs before
+  the bf16 cast too.
+* **Cost at R rows (measured, synthetic weights, chained launches re-reading the same weights, desktop in use, two runs plus a
+  third at R 1/3/5).** Extra ms a row: wq_a+wkv 0.000-0.001 (R 2-5), 0.005 (R 8); wq_b 0.005-0.013 (R 3-5), 0.018 (R 8); wo_b
+  0.002-0.009 (R 3-5), 0.037 (R 8). The grouped BF16 wo_a through `mx.matmul` with R columns: 0.054-0.061 ms at one row,
+  0.125-0.130 ms flat from R = 2 to 8 (+0.018 a row at R 5), not row-exact. **The attention projections of one layer (three FP8
+  plus wo_a): 0.39-0.41 ms at R = 5 against 1.15-1.20 ms for the one-row path run five times: about +1.9-2.4 ms a verified row
+  over 43 layers** (wo_a via `mx.matmul`; running wo_a row by row through the exact one-row matmul would add ~2.4 ms a row).
+* **A side result: the one-row case is faster than the shipped kernel and still bit-identical.** At R = 1: wq_a+wkv -13 to
+  -14 %, wq_b -30 to -32 %, wo_b -21 to -24 %, shared w13 -19 to -21 %, shared w2 -21 to -22 %, indexer wq_b -2 to -4 %; over
+  the 223 FP8 GEMVs of a decode token 10.8-11.1 ms against 8.2-8.6 ms: **-2.5 ms a token (three runs)**. Synthetic and
+  chained, so the smaller weights partly sit in the system cache; a real token streams every layer's weights from DRAM, and the
+  effect there is unmeasured. It is a candidate bit-identical floor lever of its own (`F1` in the research file, needs a model
+  A/B).
+
+**`m` so far (derived, per verified row, 43 layers):** sparse attention ~1.3 ms (S1a) + attention projections ~1.9-2.4 ms.
+Not yet priced: the routed experts (the union of the rows' experts; MLX kernels), the shared expert (FP8, the rows kernel
+applies), the router, hyper-connections, norms and RoPE (one-row kernels per row), the head GEMV (1.32 GB, Cachalot's own
+BF16 kernel), Engram, and the per-layer host synchronisation (one per MoE layer for all rows, so shared by the rows).
+
+**Needs Hamed (later):** whether the verify may use MLX's multi-row kernels for wo_a and the routed experts (cheaper, rows
+round differently from one-row decode, so emitted tokens can differ at near-ties, as Rapid-MLX's do) or must stay row-exact
+(row-by-row one-row calls for those ops, +2-3 ms a row for wo_a alone).
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.
