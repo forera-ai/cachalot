@@ -183,3 +183,235 @@ def hc_mixes_rows(x: mx.array, hc_fn: mx.array, hc_scale: mx.array, hc_base: mx.
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
     return pre.reshape(rows, hc_mult), post.reshape(rows, hc_mult), comb.reshape(rows, hc_mult, hc_mult)
+
+
+# ---------------------------------------------------------------------------
+# Glue: hc_pre + rms_norm, rms_norm, hc_post (decode_fused_metal), router (router_fused_metal), for R rows in one launch.
+# Each body is the one-row kernel's with the row's input and output arrays offset; nothing else changes.
+# ---------------------------------------------------------------------------
+@cache
+def _hc_pre_norm_rows_kernel(hc_mult: int, has_pre: bool):
+    combine = (
+        "\n".join(f"            v += pr[{h}] * float(xr[{h} * n + d]);" for h in range(hc_mult))
+        if has_pre else "            v = float(xr[d]);"
+    )
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint row_i = threadgroup_position_in_grid.y;
+        uint n = dims[0];
+        float eps = eps_in[0];
+        auto xr = x + row_i * {hc_mult if has_pre else 1} * n;
+        {"auto pr = pre + row_i * " + str(hc_mult) + ";" if has_pre else ""}
+        threadgroup float partial[256];
+        float acc = 0.0f;
+        for (uint d = tid; d < n; d += 256) {{
+            float v = 0.0f;
+{combine}
+            v = float(T(v));   // hc_pre returns x.dtype before the norm
+            acc += v * v;
+        }}
+        partial[tid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = 128; stride > 0; stride >>= 1) {{
+            if (tid < stride) partial[tid] += partial[tid + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        float rs = metal::rsqrt(partial[0] / float(n) + eps);
+        for (uint d = tid; d < n; d += 256) {{
+            float v = 0.0f;
+{combine}
+            v = float(T(v));
+            out[row_i * n + d] = T(float(weight[d]) * (v * rs));
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"hc_pre_norm_rows_h{hc_mult}_{int(has_pre)}",
+        input_names=["x", "pre", "weight", "dims", "eps_in"] if has_pre else ["x", "weight", "dims", "eps_in"],
+        output_names=["out"],
+        source=source,
+        header=HEADER,
+    )
+
+
+def hc_pre_norm_rows(x: mx.array, pre_mix: mx.array, weight: mx.array, *, eps: float) -> mx.array:
+    """x [R, hc, n], pre_mix [R, hc] -> [R, n]; row r equals hc_pre_norm_1d(x[r], pre_mix[r], weight)."""
+    rows, hc, n = x.shape
+    return _hc_pre_norm_rows_kernel(hc, True)(
+        inputs=[x.reshape(-1), pre_mix.astype(mx.float32).reshape(-1), weight, u32(n), f32(eps)],
+        template=[("T", x.dtype)],
+        grid=(256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows * n,)],
+        output_dtypes=[x.dtype],
+    )[0].reshape(rows, n)
+
+
+def rms_norm_rows(x: mx.array, weight: mx.array, *, eps: float) -> mx.array:
+    """x [R, n] -> [R, n]; row r equals rms_norm_1d(x[r], weight)."""
+    rows, n = x.shape
+    return _hc_pre_norm_rows_kernel(1, False)(
+        inputs=[x.reshape(-1), weight, u32(n), f32(eps)],
+        template=[("T", x.dtype)],
+        grid=(256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows * n,)],
+        output_dtypes=[x.dtype],
+    )[0].reshape(rows, n)
+
+
+@cache
+def _hc_post_rows_kernel(hc_mult: int):
+    lines = []
+    for h in range(hc_mult):
+        terms = " + ".join(f"cr[{j} * {hc_mult} + {h}] * float(rr[{j} * n + d])" for j in range(hc_mult))
+        lines.append(f"        out[row_i * {hc_mult} * n + {h} * n + d] = T(pr[{h}] * yv + ({terms}));")
+    source = f"""
+        uint d = thread_position_in_grid.x;
+        uint row_i = thread_position_in_grid.y;
+        uint n = dims[0];
+        if (d >= n) return;
+        auto rr = residual + row_i * {hc_mult} * n;
+        auto pr = post + row_i * {hc_mult};
+        auto cr = comb + row_i * {hc_mult * hc_mult};
+        float yv = float(y[row_i * n + d]);
+{chr(10).join(lines)}
+    """
+    return mx.fast.metal_kernel(
+        name=f"hc_post_rows_h{hc_mult}",
+        input_names=["y", "residual", "post", "comb", "dims"],
+        output_names=["out"],
+        source=source,
+        header=HEADER,
+    )
+
+
+def hc_post_rows(y: mx.array, residual: mx.array, post: mx.array, comb: mx.array) -> mx.array:
+    """y [R, n], residual [R, hc, n], post [R, hc], comb [R, hc, hc] -> [R, hc, n]; row r equals hc_post_1d(...)."""
+    rows, hc, n = residual.shape
+    return _hc_post_rows_kernel(hc)(
+        inputs=[y.reshape(-1), residual.reshape(-1), post.astype(mx.float32).reshape(-1),
+                comb.astype(mx.float32).reshape(-1), u32(n)],
+        template=[("T", residual.dtype)],
+        grid=(n, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows * hc * n,)],
+        output_dtypes=[residual.dtype],
+    )[0].reshape(rows, hc, n)
+
+
+@cache
+def _router_scores_rows_kernel(hidden: int, n_rows: int):
+    source = f"""
+        constexpr uint R = {n_rows};
+        uint global_tid = thread_position_in_grid.x;
+        uint lane = thread_index_in_simdgroup;
+        uint row = global_tid >> 5;
+        uint n_e = n_experts[0];
+        if (row >= n_e) return;
+        const device T* wrow = weight + row * {hidden};
+        float acc[R];
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) acc[r] = 0.0f;
+        for (uint k = lane; k < {hidden}; k += 32) {{
+            float wv = float(wrow[k]);
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) acc[r] += float(x[r * {hidden} + k]) * wv;
+        }}
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {{
+            float a = simd_sum(acc[r]);
+            if (lane == 0) {{
+                float s = a / gate_temp[0];
+                float sp = metal::max(s, 0.0f) + metal::log(1.0f + metal::exp(-metal::abs(s)));
+                scores[r * n_e + row] = metal::sqrt(sp);
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"router_scores_rows_k{hidden}_r{n_rows}",
+        input_names=["x", "weight", "n_experts", "gate_temp"],
+        output_names=["scores"],
+        source=source,
+        header=HEADER,
+    )
+
+
+@cache
+def _router_topk_rows_kernel(n_threads: int, topk: int):
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint row_i = threadgroup_position_in_grid.y;
+        uint n = n_experts[0];
+        auto sr = scores + row_i * n;
+        threadgroup float best_v[{n_threads}];
+        threadgroup uint best_i[{n_threads}];
+        float sel = (tid < n) ? sr[tid] + bias[tid] : -INFINITY;
+        bool taken = false;
+        for (uint r = 0; r < {topk}; ++r) {{
+            best_v[tid] = taken ? -INFINITY : sel;
+            best_i[tid] = tid;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = {n_threads // 2}; s > 0; s >>= 1) {{
+                if (tid < s) {{
+                    float ov = best_v[tid + s];
+                    uint oi = best_i[tid + s];
+                    if (ov > best_v[tid] || (ov == best_v[tid] && oi > best_i[tid])) {{
+                        best_v[tid] = ov;
+                        best_i[tid] = oi;
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            uint winner = best_i[0];
+            if (tid == winner) taken = true;
+            if (tid == 0) {{
+                indices[row_i * {topk} + {topk} - 1 - r] = int(winner);
+                weights[row_i * {topk} + {topk} - 1 - r] = sr[winner];
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        if (tid == 0) {{
+            float total = 0.0f;
+            for (uint j = 0; j < {topk}; ++j) total += weights[row_i * {topk} + j];
+            float denom = total + 1e-20f;
+            for (uint j = 0; j < {topk}; ++j) weights[row_i * {topk} + j] = weights[row_i * {topk} + j] / denom * route_scale[0];
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"router_topk_rows_t{n_threads}_k{topk}",
+        input_names=["scores", "bias", "n_experts", "route_scale"],
+        output_names=["indices", "weights"],
+        source=source,
+        header=HEADER,
+    )
+
+
+def route_topk_rows(x: mx.array, weight: mx.array, bias: mx.array, *, topk: int = 6, gate_temp: float = 1.0,
+                    route_scale: float = 1.5) -> tuple[mx.array, mx.array, mx.array]:
+    """x [R, hidden] -> (indices int32 [R, topk], weights [R, topk], scores [R, n_experts]); row r equals
+    router_fused_metal.route_topk_fused(x[r], ...)."""
+    rows, hidden = x.shape
+    if not 1 <= rows <= MAX_ROWS:
+        raise ValueError(f"1 <= rows <= {MAX_ROWS} required, got {rows}")
+    n_experts = weight.shape[0]
+    scores = _router_scores_rows_kernel(hidden, rows)(
+        inputs=[x.reshape(-1), weight, u32(n_experts), f32(float(gate_temp))],
+        template=[("T", weight.dtype)],
+        grid=(n_experts * 32, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows * n_experts,)],
+        output_dtypes=[mx.float32],
+    )[0]
+    n_threads = 1
+    while n_threads < n_experts:
+        n_threads *= 2
+    n_threads = max(n_threads, 32)
+    indices, weights = _router_topk_rows_kernel(n_threads, topk)(
+        inputs=[scores, bias.astype(mx.float32), u32(n_experts), f32(float(route_scale))],
+        template=[],
+        grid=(n_threads, rows, 1),
+        threadgroup=(n_threads, 1, 1),
+        output_shapes=[(rows * topk,), (rows * topk,)],
+        output_dtypes=[mx.int32, mx.float32],
+    )
+    return indices.reshape(rows, topk), weights.reshape(rows, topk), scores.reshape(rows, n_experts)

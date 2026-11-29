@@ -26,7 +26,14 @@ import mlx.core as mx
 
 from cachalot.model.bf16_gemv_metal import bf16_gemv_f32
 from cachalot.model.decode_fused_metal import hc_mixes_1d, hc_post_1d, hc_pre_norm_1d, rms_norm_1d
-from cachalot.model.decode_rows_metal import bf16_gemv_f32_rows, hc_mixes_rows
+from cachalot.model.decode_rows_metal import (
+    bf16_gemv_f32_rows,
+    hc_mixes_rows,
+    hc_post_rows,
+    hc_pre_norm_rows,
+    rms_norm_rows,
+    route_topk_rows,
+)
 from cachalot.model.router_fused_metal import route_topk_fused
 
 L, HC, H = 40, 4, 5120
@@ -92,6 +99,23 @@ def main() -> None:
     glue = 86 * t_pre + 86 * t_post + 43 * t_norm + 43 * t_router
     print(f"per-row glue: hc_pre_norm {t_pre:.4f}, hc_post {t_post:.4f}, rms_norm {t_norm:.4f}, router {t_router:.4f} ms; "
           f"a token {glue:.2f} ms (= the cost of each extra verified row while these run once per row)", flush=True)
+    pre8 = mx.random.uniform(shape=(8, HC)).astype(mx.float32)
+    post8 = mx.random.uniform(shape=(8, HC)).astype(mx.float32)
+    comb8 = mx.random.uniform(shape=(8, HC, HC)).astype(mx.float32)
+    y8 = mx.random.normal((8, H)).astype(mx.bfloat16)
+    mx.eval(pre8, post8, comb8, y8)
+    glue_rows = {}
+    for r in rows_list:
+        a = chained(lambda i: hc_pre_norm_rows(xs[:r], pre8[:r], nw, eps=1e-6), L)
+        b = chained(lambda i: hc_post_rows(y8[:r], xs[:r], post8[:r], comb8[:r]), L)
+        c = chained(lambda i: rms_norm_rows(y8[:r], nw, eps=1e-6), L)
+        d = chained(lambda i: list(route_topk_rows(y8[:r], gates[i], bias)), L)
+        glue_rows[r] = 86 * a + 86 * b + 43 * c + 43 * d
+        print(f"  rows kernels R{r}: hc_pre_norm {a:.4f}, hc_post {b:.4f}, rms_norm {c:.4f}, router {d:.4f} ms; a token {glue_rows[r]:.2f} ms",
+              flush=True)
+    r0 = rows_list[0]
+    for r in rows_list[1:]:
+        print(f"  glue with rows kernels: +{(glue_rows[r] - glue_rows[r0]) / (r - r0):.2f} ms a verified row (R{r})")
 
     n_exp = 120
     q = []
@@ -115,6 +139,23 @@ def main() -> None:
     def expert_twice(i):
         return expert(i) + expert(i)
 
+    xm = mx.random.normal((8, H)).astype(mx.bfloat16)
+    hm = mx.random.normal((8, 2304)).astype(mx.bfloat16)
+    mx.eval(xm, hm)
+
+    def expert_m(m):
+        def fn(i):
+            e = q[i % n_exp]
+            return [mx.quantized_matmul(xm[:m], *e[0], **kwq), mx.quantized_matmul(xm[:m], *e[2], **kwq),
+                    mx.quantized_matmul(hm[:m], *e[1], **kwq)]
+        return fn
+
+    multi = {m: chained(expert_m(m), n_exp) for m in (1, 2, 3, 4)}
+    print("routed expert through MLX multi-row qmm, streamed: " + ", ".join(f"M={m} {t:.4f} ms" for m, t in multi.items()), flush=True)
+    for f in (0.0, 0.25, 0.5):
+        # an extra row brings 6 (1 - f) new experts (one row each) and adds a row to 6 f experts already in the block
+        per_row = 40 * (6 * (1 - f) * multi[1] + 6 * f * (multi[2] - multi[1]))
+        print(f"  overlap f = {f:.2f}: +{per_row:.2f} ms a verified row (MLX multi-row)")
     streamed = chained(expert, n_exp)
     twice = chained(expert_twice, n_exp)
     repeat = twice - streamed

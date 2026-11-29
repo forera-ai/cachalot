@@ -45,6 +45,7 @@ rule for `m` up to about 30 ms at p = 0.72.
   matching prefix (greedy) or by rejection sampling (temperature > 0), roll back the ring and compressed state for the rest.
 * Kernel: a multi-row variant of `sparse_attention_decode_1d` reading the ring and the compressed KV in place (also removes
   the two per-token concatenations, 0.7-1.2 ms at 25k, measured 0.85.7).
+* **Hamed, 2026-11-29: MLX multi-row kernels are allowed for the routed experts and wo_a** (section 4, S1b part 3).
 * **Output-changing** as a whole: the emitted tokens follow the target's distribution, but a batched verify can round
   differently from a one-row forward wherever a multi-row kernel is not bit-identical, and budget-0 drops per row may differ
   from sequential decode (P7). The default is Hamed's call after the Pareto harness.
@@ -213,6 +214,30 @@ of ~2.3 a row) = **~15-17 ms with today's per-row glue, ~12-14 ms with rows glue
 **Not priced and the largest risk:** the host. Today a token builds ~18 ms of graph on the CPU between 44 synchronisations.
 Every op that runs once per row multiplies its share of that; ops with a rows kernel do not. Only the in-process S1e
 measurement says whether the verify is GPU- or CPU-bound.
+
+### Decision and S1b part 3, 2026-11-29 (0.91.0): MLX multi-row allowed; the glue has rows kernels
+
+**Hamed's decision (2026-11-29): "Use MLX multi-row".** The verify may run the routed experts (`mx.quantized_matmul`) and the
+grouped wo_a (`mx.matmul`) with several rows per call, so verified rows round differently from one-row decode there and the
+emitted tokens can differ from sequential decode at near-ties. Everything Cachalot computes with its own kernels stays
+row-exact. The knob will be off by default and output-changing; its default goes through the Pareto harness and is Hamed's.
+
+**Built.** `decode_rows_metal`: `hc_pre_norm_rows`, `rms_norm_rows`, `hc_post_rows` (one threadgroup or grid row per row, the
+one-row body with the row's arrays offset) and `route_topk_rows` (scores with R accumulators so the 384 x 5120 gate is read
+once, then one top-k threadgroup per row). 16 cases bit-identical to the one-row kernels (`tests/test_decode_rows_metal.py`).
+Small inputs sit in Metal's constant address space, so the row pointers are `auto`.
+
+**Streamed prices (measured, two runs).** Glue with rows kernels: 4.1-4.5 ms a token at every R from 1 to 5 (one run's R 3 cell
+noisy), i.e. **+0.06-0.07 ms a verified row** (3.7-3.8 when the glue runs per row). Routed experts through MLX multi-row qmm:
+an expert 0.027 / 0.035 / 0.045 / 0.056 ms at M = 1 / 2 / 3 / 4 rows; per verified row **+6.4-6.7 ms at overlap 0, 5.3-5.5 at
+0.25, 4.2-4.3 at 0.5**; row-exact one-row calls 5.4-5.9 at any overlap, so multi-row saves ~1.1-1.6 ms a row only when rows
+share experts.
+
+**`m`, reassembled (derived, ms a verified row):** attention 1.3 + projections 1.5-1.7 + shared expert 0.6-0.8 + head 0-0.2 +
+hc mixes 0.05-0.1 + glue 0.06-0.07 + routed experts 4.2-6.7 + compressor, indexer, Engram, RoPE and FP8 activation quantization
+(unpriced, at most ~2.3) = **~7.8-13.1 ms, central ~10.5** (overlap 0.25, small ops ~1.2). At p = 0.72 and K 3-4 that is
+**~1.45-1.69x** (section 2's table, m 8-12), before the host's graph cost. Remaining unknowns for the record: overlap f and the
+host (S1e), acceptance (S1d).
 
 ## 5-8. Explanation, generalization, bottleneck after, kind
 

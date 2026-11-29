@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.91.0): MLX multi-row allowed (Hamed); verify glue rows kernels; a verified row ~10.5 ms
+>
+> Section 18.289, `docs/D2-BUDGET0-RECORD.md` S1b part 3. Hamed: "Use MLX multi-row" (routed experts, wo_a). Built `hc_pre_norm_rows`, `rms_norm_rows`, `hc_post_rows`, `route_topk_rows` (16 cases bit-identical with the head and mixes). Streamed: glue +0.06-0.07 ms a verified row; routed experts via multi-row qmm +6.4 / 5.4 / 4.3 ms at overlap 0 / 0.25 / 0.5. `m` ~7.8-13.1 ms (central ~10.5): D2 ~1.45-1.69x at p 0.72 before the host's graph cost. **Next:** S1d (acceptance, MODEL ~45-60 min) as the cheapest go/no-go, then the verify forward and S1e. **Needs Hamed:** a go for S1d when memory allows (~45 GiB available for a 16 GiB arm).
+
 > ## Start here (2026-11-29, 0.90.0): S1b part 2: a verified row prices at ~15-17 ms today, ~12-14 ms with rows glue
 >
 > Section 18.288, `docs/D2-BUDGET0-RECORD.md` S1b part 2. Hamed: "Yes, go ahead". MLX's multi-row `quantized_matmul` and grouped `mx.matmul` are not row-exact, so a row-exact verify calls them per row. Built `decode_rows_metal` (head GEMV and hc mixes for 1-8 rows, bit-identical, 8 cases). Streamed: head +0-0.2 ms a verified row, hc mixes +0.05-0.1, other glue +3.8 (no rows kernel yet), routed experts +5.5-7.2 row-exact. Assembled with S1a/S1b part 1: ~15-17 ms a verified row, ~12-14 with rows glue; D2 ~1.37-1.55x at p 0.72 before the host's graph cost (unpriced, S1e). **Next:** rows kernels for hc_pre_norm, hc_post, rms_norm and the router (LIGHT), then S1d/S1e (MODEL). **Needs Hamed:** the row-exact question; S1d, S1e.
@@ -9670,6 +9674,20 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.289 MLX multi-row allowed; rows kernels for the verify's glue (0.91.0) — 2026-11-29
+
+**Goal.** Hamed: "Use MLX multi-row" (0.90.0's closing question: row-exact or MLX multi-row for the verify's routed experts and wo_a). Then the remaining glue's rows kernels and the experts re-priced with multi-row calls.
+
+**Decision recorded.** Routed experts and the grouped wo_a may run several rows a call in the verify (rows round differently from one-row decode there); Cachalot's own kernels stay row-exact; the knob will be off by default, output-changing, its default through the Pareto harness and Hamed's.
+
+**Built.** `decode_rows_metal`: `hc_pre_norm_rows`, `rms_norm_rows`, `hc_post_rows`, `route_topk_rows` (the one-row bodies with the row's arrays offset; router scores with R accumulators). The first build failed to compile because MLX passes small inputs in the constant address space; the row pointers are `auto`. `tests/test_decode_rows_metal.py`: 16 cases bit-identical.
+
+**Measured (`micro_glue_rows_stream.py`, two runs).** Glue with rows kernels 4.1-4.5 ms a token at R 1-5 (one noisy cell): +0.06-0.07 ms a verified row. Routed expert through multi-row qmm, streamed: 0.027 / 0.035 / 0.045 / 0.056 ms at M 1 / 2 / 3 / 4: per verified row +6.4-6.7 / 5.3-5.5 / 4.2-4.3 ms at overlap 0 / 0.25 / 0.5; one-row calls repeated on the same expert 0.020-0.025 ms, so row-exact experts cost 5.4-5.9 at any overlap.
+
+**Reading.** `m` ~7.8-13.1 ms a verified row, central ~10.5 (derived); D2 ~1.45-1.69x at p 0.72 and K 3-4 before the host's graph cost. Routed experts are the largest part and depend on how much consecutive tokens share experts. LEDGER DS-VERIFY-M-MULTIROW.
+
+**Shipped.** Kernels, tests, benchmark changes; nothing calls them. No default or numerics changed. **Next:** S1d (acceptance on 1017 under budget 0, greedy and 0.6), the cheapest go/no-go; then the verify forward (layer-major driver on the rows kernels) and S1e. **Needs Hamed:** S1d's go when the machine can take it.
 
 ### 18.288 S1b part 2: head, glue and routed experts at R rows, streamed (0.90.0) — 2026-11-29
 

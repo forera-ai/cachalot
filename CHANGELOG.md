@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.91.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.91.0)" and section 18.289; `docs/D2-BUDGET0-RECORD.md` S1b part 3. New kernels in an existing module, not wired; no default or numerics changed.
+
+### Changed
+- Design decision (Hamed): the speculative verify may use MLX's multi-row kernels for the routed experts and wo_a; Cachalot's own kernels stay row-exact. The future knob is output-changing and off by default.
+
+### Added
+- `decode_rows_metal`: `hc_pre_norm_rows`, `rms_norm_rows`, `hc_post_rows` and `route_topk_rows` for 1-8 rows in one launch, each row bit-identical to the one-row kernel (16 cases with the head and mixes).
+- `micro_glue_rows_stream.py` prices those rows kernels and the routed experts through MLX multi-row `quantized_matmul`.
+
+### Measured, not shipped
+- The glue costs +0.06-0.07 ms a verified row with the rows kernels (3.7-3.8 ms when it runs per row).
+- Routed experts through MLX multi-row: +6.4 to +4.2 ms a verified row as the rows' expert overlap goes from 0 to 0.5. A verified row now prices at ~7.8-13.1 ms (central ~10.5), D2 ~1.45-1.69x at acceptance 0.72 before the host's graph cost.
+
 ## 0.90.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.90.0)" and section 18.288; `docs/D2-BUDGET0-RECORD.md` S1b part 2. A new kernel module, not wired; no default or numerics changed.
