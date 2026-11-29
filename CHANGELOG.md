@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.94.1 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.94.1)" and section 18.294; `docs/D2-BUDGET0-RECORD.md` S1e. An instrument; no runtime code, default or numerics changed.
+
+### Added
+- `benchmarks/s1e_verify.py`: S1e, the speculative verify on the real model in one guarded process, per context (512 and 25,000 tokens by default). Exactness at the exact path (sequential decode against verify version 1, version 2 `row_exact` and version 2 default; bit-identity, max |diff|, top-1, KL). Rollback continuation after a wrong row (P9). Timing at budget 0 of sequential, version 2 and `row_exact` for K 1-5 in alternating order from the same state (each arm undone with `rollback(..., 0)`), with the store's dropped experts (P7) and the rows' expert overlap. Optional DSpark draft timing. A fit `wall = fixed + m K` and the D2 price from S1d's acceptance.
+- `tests/test_s1e_verify.py` (4): the harness's phases on the stand-in runtime: exactness and rollback report correctly, a broken rollback is caught, the runtime decodes afterwards like one that never ran them, and the fit and price arithmetic.
 ## 0.94.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.94.0)" and section 18.293; `docs/D2-BUDGET0-RECORD.md` (the verify forward, version 2, all layers). Not wired into the server; no default or decode numerics changed.

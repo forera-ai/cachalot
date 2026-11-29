@@ -405,6 +405,23 @@ rows share experts far more than on the model; lower overlap adds expert reads (
 **D2 at that m (derived):** `B / ((B + m d + draft) / T(d))`, B 89.8, draft 20-25 ms (unmeasured on 1017): m 12.5 1.55-1.60x
 at d 3-4; m 15 1.46-1.53x; m 18 1.37-1.44x; m 21 1.29-1.37x. Still above the 10 % stop rule at every value; S1e measures m.
 
+### S1e instrument, 2026-11-29 (0.94.1)
+
+`benchmarks/s1e_verify.py` (not yet run). Per context (512, 25,000 tokens; DI-1 prefill above 4,096):
+* **Exactness at budget None:** K = 4 greedy tokens through `decode_token` against verify version 1, version 2 `row_exact`
+  and version 2 default. Version 1 and `row_exact` should be bit-identical on the real runtime; for the default it reports
+  max |diff|, top-1 and KL.
+* **P9 at budget None:** verify 5 rows with row a = 1 or 4 wrong, roll back to a, decode 24 more against plain decode,
+  bit for bit.
+* **Timing at budget 0:** K 1-5, four rounds alternating sequential / version 2 / `row_exact` from the same state (each arm
+  undone with `rollback(..., 0)`), with the store's skipped experts per arm (P7) and the rows' expert overlap f by row
+  (P3, P4).
+* **`--draft`:** the DSpark head's block time on real hidden states.
+
+The summary fits `wall = fixed + m K`, takes B from the sequential arm, and prices D2 with S1d's T(d). Prediction for
+the run (from 0.94.0's synthetic assembly): m 12.5-21 ms a verified row at 512 tokens, a few ms more at 25k (the indexer
+rows), version 1 and `row_exact` bit-identical, P9 exact.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.

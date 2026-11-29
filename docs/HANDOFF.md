@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.94.1): the S1e instrument is written; the run needs Hamed's go
+>
+> Section 18.294. Hamed: "Yes, write it". `benchmarks/s1e_verify.py`: exactness at budget None (sequential against verify v1, v2 `row_exact`, v2), the P9 rollback continuation, timing at budget 0 for K 1-5 in alternating order with drops (P7) and expert overlap, optional draft timing, and the fit and D2 price. Tested on the stand-in (4 cases). **Next (MODEL):** the run, about 8-12 min at 16 GiB (needs ~45 GiB available; 49 were free at writing). **Needs Hamed:** the go.
+
 > ## Start here (2026-11-29, 0.94.0): the verify forward runs every layer multi-row; S1e is next
 >
 > Section 18.293, `docs/D2-BUDGET0-RECORD.md`. Hamed: "Source layers first". Source (compressor, indexer and cache write per row inside), index-only source, sliding layers and the head now run all rows in one call beside the reuse layers; `row_exact` is bit-identical to the shipped one-row blocks including the state after each row (53 + 24 cases). Synthetic per extra row a layer: reuse 0.23-0.35, source 0.63-0.76, index-only 0.64-0.90, sliding 0.23-0.28 ms; assembled ~12.5-18 ms a verified row with host time, so D2 ~1.37-1.60x at d 3-4 (draft 20-25 ms assumed). **Next:** S1e (MODEL, needs Hamed's go and an estimate): the verify on 1017 at K 1-5, short and 25k context, budget 0, `multi_row=False` as reference. **Needs Hamed:** S1e's go.
@@ -9690,6 +9694,18 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.294 The S1e instrument (0.94.1) — 2026-11-29
+
+**Goal.** Hamed: "Yes, write it" (0.94.0's question): the harness for S1e, and the release round.
+
+**Built.** `benchmarks/s1e_verify.py`, one guarded process on 1017. Each phase starts and ends at the same position: sequential arms run under a `take_checkpoint` and every arm ends with `spec_rollback.rollback(..., 0)`. `rollback` restores fresh copies of the compressor buffers, so one checkpoint can be rolled back to repeatedly. Phases per context: exactness at budget None; P9 continuation after a wrong row at a = 1 and K - 1; timing at the timing budget (default 0, `serve.sh`) for K 1-5 with alternating arm order, skipped experts and hits per arm, and one untimed overlap pass recording each layer's routes per row; draft timing (`--draft`, short context, 2-bit draft experts as S1d). Summary: B, version 2's fixed part and m by least squares, `row_exact`'s, and the D2 price by depth. Each context reads its own slice of `docs/HANDOFF.md` (cold text).
+
+**Tested.** `tests/test_s1e_verify.py` (4) on the stand-in runtime with a `decode_token`: exactness reports bit-identity for v1, `row_exact` and v2 (the stand-in's rows hooks are exact); the P9 check passes, and catches a rollback that leaves a perturbed window; after every phase the runtime decodes 40 tokens exactly like a fresh one. Behaviour, not raw state, is compared, because the indexer K caches keep entries beyond every read bound by design. Full suite passes.
+
+**Estimate (for the go).** Load ~20 s and draft load ~30 s; 512-token context ~1.5 min; 25k context: prompt build ~20 s, DI-1 prefill ~150-170 s (22k measured 136.5 s), phases ~2-3 min. **Total ~8-12 min** at `--budget-gib 16`, about 43-45 GiB wired, guard need ~45 GiB available. 48 GiB, the serve budget, would need ~77 GiB available.
+
+**Shipped.** The harness and tests; no runtime code changed. **Needs Hamed:** the go for the run.
 
 ### 18.293 The verify forward, version 2: every layer multi-row (0.94.0) — 2026-11-29
 
