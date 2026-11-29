@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.89.0): F1 run on the real model: bit-identical, not faster; closed
+>
+> Section 18.287. Hamed: "Run F1 test now", then (after a memory stop) "check the memory". `CACHALOT_FP8_GEMV_F16ACT` (default off) in one process on 1017, exact, 20 GiB, warm pass + three ABBA blocks of 16 tokens: all 13 passes identical in ids and logits; on - off +5.3 / +0.5 / +2.0 ms a token (off mean 93.6). 0.88.0's -2.5 ms came from weights re-read in cache; with 40 streamed copies the kernel gain is -1 to -9 % a launch (~-0.65 ms a token), and the wiring adds a dispatch per GEMV. F1 closed, knob stays off. The verify's attention projections re-priced streamed: +1.5-1.7 ms a verified row. **Next (LIGHT):** head, router and routed-expert rows prices, streamed. **Needs Hamed:** row-exact or MLX multi-row for wo_a and the routed experts; S1d, S1e.
+
 > ## Start here (2026-11-29, 0.88.0): S1b part 1: a row-exact multi-row FP8 GEMV; at one row it is also 13-32 % faster than the shipped one
 >
 > Section 18.286, `docs/D2-BUDGET0-RECORD.md` S1b. Hamed: "Yes, start S1b". Design fork first: a verify through one-row kernels is exact but re-reads every weight per row (no gain); multi-row kernels are row-exact only in Cachalot's own kernels, not MLX's (wo_a, routed experts). Built `fp8_gemv_rows_metal` (R accumulators, weights decoded once, fp16 activations exact for E4M3): 49 cases bit-identical per row. A layer's attention projections at R = 5: 0.39-0.41 ms against 1.15-1.20 for five one-row passes (+1.9-2.4 ms a verified row). Side result: at R = 1 it beats the shipped FP8 GEMV by 13-32 % a launch, -2.5 ms a token over 223 GEMVs (synthetic, chained; lever F1, needs a model A/B). **Next (LIGHT):** the shared expert, head GEMV and router rows kernels, then the routed experts' union. **Needs Hamed:** row-exact or MLX multi-row for wo_a and the routed experts; F1's A/B; S1d, S1e.
@@ -9662,6 +9666,20 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.287 F1 on the real model: bit-identical, not faster; S1b re-priced with streamed weights (0.89.0) — 2026-11-29
+
+**Goal.** Hamed: "Run F1 test now" (0.88.0's closing question). The first settle timed out at ~36 of 65 GiB available (a 36 GiB arm; ~53 GiB of applications' anonymous memory); after Hamed freed memory ("check the memory") settle passed at 54 GiB for a 20 GiB arm.
+
+**Built.** `CACHALOT_FP8_GEMV_F16ACT` (`fp8_linear_metal.F16ACT`, default off) in `fp8_linear_quantized`'s fused branch; `moe_layer_metal._compiled_moe_block` takes the knob as an lru_cache key so the shared expert's traced GEMVs follow it. `benchmarks/f1_fp8_f16act_ab.py`: decode_resident's method (reset, prefill, greedy decode, repeat) with the knob flipped between passes in the order warm-off then ABBA, checking each pass's ids and a SHA-256 of every step's logits against the warm pass. Two tests (bit identity through `fp8_linear`; one trace per setting).
+
+**Measured.** `guarded_run.sh --budget-gib 20` (peak wired 44.7 GiB, swap flat at 736 MB), 1017 and its internal bank, exact path, 16-token prompt, 16 greedy tokens, MLX 0.32.4; load 3.6-5.4 with Hamed's applications open. All 13 passes bit-identical to the warm pass. Off: 96.44, 93.91, 90.93, 96.19, 92.66, 91.48 ms a token (mean 93.6); on: 106.04 (also compiling), 94.99, 94.07, 94.14, 94.54, 93.67 (mean 96.2; 94.3 without the first); ABBA on - off +5.3, +0.5, +2.0. Hit rate 74 %: at 20 GiB each pass's prefill reloads the experts it evicted, which is why the tokens sit above the ~77 ms floor; decode requests are identical across passes. Log `benchmarks/results/f1/f1_20261129-163922.out` (gitignored). The first run's driver crashed in its summary print after all passes (it filtered on a 99 % hit rate); fixed.
+
+**Streamed re-price.** `benchmarks/micro_trunk_rows_stream.py`, 40 distinct copies per shape, three runs (1 and 3 agree, 2 noisy): one-row rows kernel against shipped -1 to -9 % a launch (~-0.65 ms a token over the FP8 family); a layer's attention projections at R 1/3/5/8 0.27 / 0.34 / 0.42-0.43 / 0.73 ms against 0.28 / 0.84 / 1.39-1.41 / 2.25 for the one-row path R times (+1.5-1.7 ms a verified row at R 3-5); wo_a 0.10 ms at one row streamed (0.055 cached).
+
+**Reading.** F1 closed: bit-identical on the model, no real-token gain; a chained benchmark that re-reads one buffer over-states a bandwidth-bound kernel (the FP8 GEMVs' small matrices fit the 96 MB system cache). The multi-row economics survive streaming: reading a weight once for several rows is what saves time, and that does not depend on cache residency. `m` so far ~3.4-3.8 ms a verified row (attention 1.3, projections 1.5-1.7, shared expert ~0.6-0.8). LEDGER DS-FP8-F16ACT (closed), DS-TRUNK-ROWS-STREAM.
+
+**Shipped.** The knob (default off, closed), the driver, the streamed benchmark, two tests, a Lab brief (`docs/lab/briefs/2026-11-29-runtime-0.89.0.md`). No default or numerics changed. **Next (LIGHT):** streamed prices for the head GEMV, router and routed experts at R rows. **Needs Hamed:** the row-exact question; S1d, S1e.
 
 ### 18.286 S1b part 1: the trunk projections at R rows; a faster one-row FP8 GEMV found on the way (0.88.0) — 2026-11-29
 

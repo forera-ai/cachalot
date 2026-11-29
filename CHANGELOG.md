@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.89.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.89.0)" and section 18.287; Lab brief `docs/lab/briefs/2026-11-29-runtime-0.89.0.md`. One knob added, default off and closed; no default or numerics changed.
+
+### Added
+- `CACHALOT_FP8_GEMV_F16ACT=1` (default off): DeepSeek's one-row decode FP8 GEMV through the multi-row kernel at one row. The compiled MoE block now keys its trace on it, so a benchmark can flip it between passes.
+- `benchmarks/f1_fp8_f16act_ab.py`: one-process ABBA of the knob on the real model with per-pass bit-identity checks (decoded ids and a hash of every step's logits).
+- `benchmarks/micro_trunk_rows_stream.py`: the multi-row trunk prices with 40 distinct weight copies per shape, so launches stream from DRAM.
+- Tests: the knob is bit-identical through `fp8_linear`; the compiled MoE block traces once per knob setting.
+
+### Measured, not shipped
+- Lever F1 closed. On the 1017 checkpoint (20 GiB, exact, three ABBA blocks of 16 tokens) every pass was bit-identical, and the knob was not faster: on - off +5.3, +0.5, +2.0 ms a token (first block includes the new kernels' compilation). With streamed weights its kernel gain is -1 to -9 % a launch (~-0.65 ms a token); 0.88.0's -2.5 ms came from weights re-read in cache.
+- The verify's attention projections re-priced with streamed weights: +1.5-1.7 ms a verified row at 3-5 rows (0.88.0's cached figure: 1.9-2.4).
+
 ## 0.88.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.88.0)" and section 18.286; `docs/D2-BUDGET0-RECORD.md` S1b part 1. A new kernel module, not wired; no default or numerics changed.

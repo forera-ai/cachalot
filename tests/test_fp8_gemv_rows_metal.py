@@ -61,3 +61,27 @@ def test_fp32_outputs_identical_before_the_bf16_cast() -> None:
         ref = fp8_gemv_decoded(dr, sr, w, s)
         mx.eval(out, ref)
         assert np.array_equal(np.array(out[r].view(mx.uint32)), np.array(ref.view(mx.uint32)))
+
+
+def test_f16act_knob_is_bit_identical_through_fp8_linear(monkeypatch) -> None:
+    """CACHALOT_FP8_GEMV_F16ACT (lever F1) routes one-row decode through the rows kernel: same bits as the shipped path."""
+    import cachalot.model.fp8_linear_metal as lin
+
+    for n, k in SHAPES:
+        w, s = _weights(n, k, 7 * n + k)
+        x = (mx.random.normal((k,)) * 2).astype(mx.bfloat16)
+        monkeypatch.setattr(lin, "F16ACT", False)
+        ref = fp8_linear(x, w, s)
+        monkeypatch.setattr(lin, "F16ACT", True)
+        out = fp8_linear(x, w, s)
+        mx.eval(ref, out)
+        assert np.array_equal(np.array(ref.view(mx.uint16)), np.array(out.view(mx.uint16))), (n, k)
+
+
+def test_compiled_moe_block_traces_per_knob_setting() -> None:
+    from cachalot.model.moe_layer_metal import _compiled_moe_block
+
+    a = _compiled_moe_block(6, 2, 128, 5120, 10.0, mx.bfloat16, False)
+    b = _compiled_moe_block(6, 2, 128, 5120, 10.0, mx.bfloat16, True)
+    assert a is not b
+    assert a is _compiled_moe_block(6, 2, 128, 5120, 10.0, mx.bfloat16, False)

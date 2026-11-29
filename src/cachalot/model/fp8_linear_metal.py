@@ -18,6 +18,14 @@ from cachalot.model.fp8_gemv_metal import (
 
 FUSED_FP8 = os.environ.get("CACHALOT_FUSED_FP8", "1") != "0"
 
+# CACHALOT_FP8_GEMV_F16ACT=1 (default off; lever F1, docs/RESEARCH-SWEEP-2026-11-29.md, HANDOFF 18.287) runs the one-row decode
+# FP8 GEMV through `fp8_gemv_rows_metal` at R = 1: the same thread mapping and per-row arithmetic as the shipped
+# `fp8_gemv_decoded`, with the decoded activation passed as fp16 (exact for every E4M3 value) and each weight decoded once.
+# Bit-identical (tests/test_fp8_gemv_rows_metal.py, and on the 1017 model: ids and logits identical over 13 passes). CLOSED in
+# 0.89.0: not faster on a real token (on - off +0.5 to +5.3 ms); streamed synthetic weights give only -1 to -9 % a launch. A
+# module global so a benchmark can flip it between passes; the compiled MoE block keys its trace on it (moe_layer_metal).
+F16ACT = os.environ.get("CACHALOT_FP8_GEMV_F16ACT", "0") == "1"
+
 
 @dataclass(frozen=True)
 class QuantizedActivation:
@@ -70,6 +78,16 @@ def fp8_linear_quantized(
             f"weight expects {in_features} inputs, "
             f"quantized activation has {x.in_features}"
         )
+
+    if x.decoded is not None and FUSED_FP8 and F16ACT:
+        from cachalot.model.fp8_gemv_rows_metal import fp8_gemv_decoded_rows
+
+        return fp8_gemv_decoded_rows(
+            x.decoded.reshape(1, -1),
+            x.scales.reshape(1, -1),
+            weight,
+            weight_scales,
+        )[0].astype(mx.bfloat16)
 
     if x.decoded is not None and FUSED_FP8:
         return fp8_gemv_decoded(

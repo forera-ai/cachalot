@@ -10,6 +10,7 @@ from cachalot.model.expert_metal import routed_expert_forward
 from cachalot.model.moe_fused_metal import fused_routed_experts
 from cachalot.model.router_fused_metal import route_topk_fused
 from cachalot.model.router_mlx import RouterResult, route_topk
+from cachalot.model import fp8_linear_metal as _fp8_lin
 from cachalot.model.shared_expert_metal import _fused_w13, shared_expert_forward_fused
 from cachalot.storage.index import ExpertEntry
 
@@ -98,9 +99,13 @@ def _compiled_moe_block(
     hidden: int,
     swiglu_limit: float,
     out_dtype,
+    fp8_f16act: bool = False,
 ):
     """
     mx.compile of one decode layer's whole MoE block on an affine bank.
+
+    `fp8_f16act` is `fp8_linear_metal.F16ACT` at call time: the shared expert's FP8 GEMVs branch on it while tracing, so each
+    setting needs its own trace (the lru_cache key).
 
     The shared expert's weights are resident and differ per layer, so they
     enter as arguments: every layer has the same shapes and the trace is built
@@ -334,7 +339,7 @@ def moe_layer_forward(
             w13, w13_scales = _fused_w13(shared_w1, shared_w1_scales, shared_w3, shared_w3_scales)
             output = _compiled_moe_block(
                 len(experts), fmt.bits, fmt.group_size, int(x.shape[0]),
-                float(swiglu_limit), x.dtype,
+                float(swiglu_limit), x.dtype, _fp8_lin.F16ACT,
             )(
                 x,
                 weights,

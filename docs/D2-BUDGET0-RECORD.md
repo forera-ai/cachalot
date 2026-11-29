@@ -158,6 +158,31 @@ BF16 kernel), Engram, and the per-layer host synchronisation (one per MoE layer 
 round differently from one-row decode, so emitted tokens can differ at near-ties, as Rapid-MLX's do) or must stay row-exact
 (row-by-row one-row calls for those ops, +2-3 ms a row for wo_a alone).
 
+### F1 and a streamed re-price, 2026-11-29 (0.89.0)
+
+**F1 on a real token (measured).** `CACHALOT_FP8_GEMV_F16ACT=1` (default off) routes the one-row decode FP8 GEMV through the
+rows kernel at R = 1; the compiled MoE block keys its trace on the knob. `benchmarks/f1_fp8_f16act_ab.py` under
+`guarded_run.sh --budget-gib 20`, one process, 1017 checkpoint and internal bank, exact path: a warm pass, then three ABBA
+blocks of a 16-token prompt and 16 greedy tokens. The machine: Hamed's applications open (load 3.6-5.4, `siriactionsd` near
+100 % CPU), settle passed at 54 GiB available. **Bit identity held on the model:** all 13 passes gave the warm pass's decoded
+ids and SHA-256 of every step's logits. **Speed: no gain.** Off 90.9-96.4 ms a token (mean 93.6), on 93.7-106.0 (mean 96.2,
+94.3 without the first on-pass, which also compiles the new kernels and trace); ABBA blocks on - off +5.3, +0.5, +2.0 ms.
+Hit rate 74 % (each pass's prefill reloads the experts it evicted at 20 GiB; the decode requests are the same in every pass).
+
+**Why the synthetic gain vanished.** 0.88.0's -2.5 ms re-read one weight buffer per shape, which partly stayed in the system
+cache. `benchmarks/micro_trunk_rows_stream.py` uses 40 distinct copies per shape (each launch streams from DRAM): at one
+row the kernel is only 1-9 % faster per launch (three runs, the second noisy), about -0.65 ms of GPU time a token, and the
+real-token wiring adds one fp16-conversion dispatch per GEMV (223 a token). **F1 closed**; the knob stays, default off.
+
+**S1b re-priced with streamed weights (measured, runs 1 and 3 agree; run 2 noisy).** A layer's attention projections (three
+FP8 through the rows kernel, wo_a through `mx.matmul`): R 1 0.27 ms, R 3 0.34, R 5 0.42-0.43, R 8 0.73, against 0.28 / 0.84 /
+1.39-1.41 / 2.25 ms for the one-row path run R times: **+1.5-1.7 ms a verified row** over 43 layers at R 3-5 (the cached
+estimate was 1.9-2.4). wo_a streamed costs 0.10 ms at one row (0.055 cached) and ~0.147 from R 2 to 8. Shared expert rows
+kernel streamed: w13 0.047 / 0.050 / 0.067 ms and w2 0.033 / 0.038-0.041 / 0.051-0.052 at R 1 / 3 / 5.
+
+**`m` so far (derived):** attention ~1.3 + projections ~1.5-1.7 + shared expert ~0.6-0.8 (43 x (w13 + w2) extra a row at R 5)
+= ~3.4-3.8 ms a verified row; routed experts, router, hyper-connections, norms, head and Engram not yet priced.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.
