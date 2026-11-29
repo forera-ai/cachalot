@@ -20,7 +20,21 @@ What a layer-major order has to get right, and how:
 * **Rollback** (`spec_rollback`): the compressor buffers and compressed caches after row r exist only between row r and row
   r + 1 of a layer, so they are copied there into row r's `RowState`; the shared state is row r's at the end.
 * The expert store (residency, predictions) sees the rows in layer-major order. On the exact path that cannot change outputs;
-  under budget 0 it can change which experts are dropped (prediction P7 of the record).
+  under budget 0 it can change which experts are dropped (prediction P7 of the record). The store's
+  `same_layer_same_walk` is set for the verify, so a layer requested once per row does not start a new walk (which would
+  expire every row's finished predictions for the next layer but the last row's). Still open in the row-by-row layers: an
+  earlier row's request for a layer expires a later row's finished prediction aimed at that same layer (its target layer
+  has been requested), so budget-0 drops there can exceed sequential decode's until those layers run all rows at once.
+
+Version 2 (`multi_row=True`, the default): the 30 reuse layers run all rows in one call, `rt._decode_reuse_rows`
+(`verify_rows_blocks.compressed_reuse_block_rows`: the multi-row kernels, one router launch and one host sync for all rows,
+one expert-store request a layer under budget 0 or None, each distinct expert once on its rows). Each row gets its own shared
+compressed KV and top-k; the rows stay stacked between consecutive reuse layers. The other ten layers (0, 1, the four
+sources, the four index-only sources) still run row by row. Two steps go through MLX with R rows (wo_a, an expert that two
+rows chose), so a row can differ from sequential decode in its last bits there; `row_exact=True` runs those one row at a time
+and is bit-identical. Version 1 is `multi_row=False`.
+
+A runtime without `_decode_reuse_rows`, a verify of more than `MAX_ROWS` rows, or `CACHALOT_FUSED_DECODE=0` runs version 1.
 """
 
 from __future__ import annotations
@@ -30,7 +44,9 @@ from dataclasses import dataclass
 import mlx.core as mx
 
 from cachalot.model import text_decode_runtime as tdr
+from cachalot.model.sparse_attn_rows_metal import MAX_ROWS
 from cachalot.model.spec_rollback import RowState, VerifyCheckpoint, take_checkpoint
+from cachalot.model.verify_rows_blocks import reuse_rows_supported
 
 
 @dataclass
@@ -52,7 +68,12 @@ def _install(rt, shared) -> None:
     sa.compress_kv, sa.index_k, sa.topk_idxs, sa.candidates = shared
 
 
-def verify_rows(rt, token_ids: list[int], *, checkpoint: bool = True) -> VerifyResult:
+def _is_reuse_layer(layer_id: int) -> bool:
+    return layer_id > 1 and layer_id not in tdr.SOURCE_LAYERS and layer_id not in tdr.INDEX_ONLY_SOURCE_LAYERS
+
+
+def verify_rows(rt, token_ids: list[int], *, checkpoint: bool = True, multi_row: bool = True,
+                row_exact: bool = False) -> VerifyResult:
     """`verify_rows_impl` under the same guards as `TextDecodeRuntime.decode_token` (hotlist, GPU lock, wired fit)."""
     if getattr(rt, "_deferred", None) is not None:
         raise RuntimeError("finish_decoder() must run before a verify")
@@ -61,7 +82,7 @@ def verify_rows(rt, token_ids: list[int], *, checkpoint: bool = True) -> VerifyR
         rt._gpu_busy = True
         try:
             rt._wired_fit()
-            return verify_rows_impl(rt, token_ids, checkpoint=checkpoint)
+            return verify_rows_impl(rt, token_ids, checkpoint=checkpoint, multi_row=multi_row, row_exact=row_exact)
         finally:
             from time import perf_counter
 
@@ -69,7 +90,8 @@ def verify_rows(rt, token_ids: list[int], *, checkpoint: bool = True) -> VerifyR
             rt._gpu_busy = False
 
 
-def verify_rows_impl(rt, token_ids: list[int], *, checkpoint: bool = True) -> VerifyResult:
+def verify_rows_impl(rt, token_ids: list[int], *, checkpoint: bool = True, multi_row: bool = True,
+                     row_exact: bool = False) -> VerifyResult:
     """
     Feed `token_ids` at positions rt.position .. rt.position + K - 1 (token_ids[0] is the last emitted token, the rest the
     draft) and return each row's logits. Afterwards the runtime stands at position + K, as K `decode_token` calls would leave
@@ -133,10 +155,45 @@ def verify_rows_impl(rt, token_ids: list[int], *, checkpoint: bool = True) -> Ve
             if layer_id in rt.compressed_caches:
                 st.compressed_caches[layer_id] = rt.compressed_caches[layer_id]
 
-    # Layer 0 and layer 1 (Engram before its block, inside `run`), then 2 .. N_LAYERS - 1 (Engram at 14, inside `run`).
-    for layer_id in range(tdr.N_LAYERS):
+    rows_fn = getattr(rt, "_decode_reuse_rows", None)
+    use_rows = bool(multi_row and rows_fn is not None and k_rows <= MAX_ROWS and reuse_rows_supported(rt.expert_store))
+    stacked = None  # (x [R, hc, dim], pre_mix [R, hc], the per-row slices they were split into)
+
+    def run_rows(layer_id: int) -> None:
+        nonlocal stacked
+        if layer_id in tdr.ENGRAM_LAYER_IDS or layer_id in rt.compressor_states or layer_id in rt.compressed_caches:
+            raise AssertionError(f"layer {layer_id} is not a plain reuse layer")
         for r in range(k_rows):
-            run(r, layer_id)
+            if main_hiddens[r] is not None and layer_id in tdr.MTP_TARGET_LAYERS:
+                main_hiddens[r].append(mx.mean(xs[r], axis=0))
+        if stacked is not None and all(a is b for a, b in zip(stacked[2], xs + mixes, strict=True)):
+            x_rows, mix_rows = stacked[0], stacked[1]
+        else:
+            x_rows, mix_rows = mx.stack(xs), mx.stack(mixes)
+        x_rows, mix_rows, rt.windows[layer_id], routes = rows_fn(
+            layer_id, x_rows, mix_rows, start_pos, [shared[r][0] for r in range(k_rows)],
+            [shared[r][2] for r in range(k_rows)], row_exact=row_exact)
+        for r in range(k_rows):
+            xs[r], mixes[r] = x_rows[r], mix_rows[r]
+            rt._trace_decode_route(layer_id, start_pos + r, routes[r])
+        stacked = (x_rows, mix_rows, list(xs) + list(mixes))
+
+    # Layer 0 and layer 1 (Engram before its block, inside `run`), then 2 .. N_LAYERS - 1 (Engram at 14, inside `run`).
+    # The store sees one walk for the whole verify: a layer asked for once per row is not a new token.
+    store = getattr(rt, "expert_store", None)
+    held = getattr(store, "same_layer_same_walk", None)
+    if held is not None:
+        store.same_layer_same_walk = True
+    try:
+        for layer_id in range(tdr.N_LAYERS):
+            if use_rows and _is_reuse_layer(layer_id):
+                run_rows(layer_id)
+            else:
+                for r in range(k_rows):
+                    run(r, layer_id)
+    finally:
+        if held is not None:
+            store.same_layer_same_walk = held
 
     logits, hiddens, mains = [], [], []
     for r in range(k_rows):

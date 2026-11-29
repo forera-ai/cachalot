@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.93.0 (2026-11-29)
+
+HANDOFF "Start here (2026-11-29, 0.93.0)" and section 18.292; `docs/D2-BUDGET0-RECORD.md` (the verify forward, version 2). Not wired into the server; no default or decode numerics changed.
+
+### Added
+- `cachalot.model.verify_rows_blocks`: `compressed_reuse_block_rows` (DeepSeek's reuse layer for R consecutive positions in one call: the rows kernels for hc mixes, pre-norm, norms, FP8 projections, sparse attention and hc post, RoPE per row, the ring written after a pre-write snapshot, each row's own compressed bound and top-k, wo_a through MLX with R columns) and `moe_rows_forward` (one router launch and one host sync for all rows, one expert-store request a layer under miss budget 0 or None and per row otherwise, each distinct expert once on its rows through a traced per-expert chain, per-row route-order sums, the shared expert through `fp8_linear_rows`). `row_exact=True` runs wo_a and the routed experts one row at a time.
+- `verify_forward.verify_rows(..., multi_row=True)` (the default) runs the 30 reuse layers through `TextDecodeRuntime._decode_reuse_rows`; `multi_row=False` is version 1.
+- `decode_rows_metal.rope_apply_rows`: RoPE for R rows with each row's own position, bit-identical to `rope_apply_1d` per row.
+- `ResidentExpertStore.same_layer_same_walk` (default off): set by the verify so that a layer requested once per row does not start a new walk and expire the earlier rows' finished predictions.
+- `benchmarks/micro_verify_rows_v2.py`: one reuse layer for R rows, version 1 against version 2, synthetic real shapes.
+- Tests: `tests/test_verify_rows_blocks.py` (31: `row_exact` bit-identical to `compressed_reuse_block_decode` with the shipped MoE at seven starts, R 1-8, budgets None and 0; the default exact at one row and within bf16-level drift otherwise; per-row budget path; one prefetch for all rows; the runtime wrapper; RoPE rows); `tests/test_verify_forward.py` now runs every case on version 1 and version 2 (23); `tests/test_resident_store.py` gains the walk-hold case.
+
+### Fixed
+- `sparse_attn_rows_metal`: the index pointer is `auto`, so a one-key index input placed in constant memory compiles (it failed to build at position 0 with one row).
 ## 0.92.0 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.92.0)" and section 18.291; `docs/D2-BUDGET0-RECORD.md` (the verify forward). A new module, not wired into the server; no default or numerics changed.

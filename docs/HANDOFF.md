@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-11-29, 0.93.0): the verify forward, version 2: the 30 reuse layers verify all rows in one call
+>
+> Section 18.292, `docs/D2-BUDGET0-RECORD.md`. Hamed: "Yes, build V2". `verify_rows_blocks.compressed_reuse_block_rows` / `moe_rows_forward` (rows kernels, RoPE rows, MLX multi-row wo_a and shared experts, one router launch and one store request a layer under budget 0/None), wired as `verify_rows(..., multi_row=True)` for the reuse layers; `row_exact=True` is bit-identical to the shipped block at DeepSeek's shapes (31 + 23 cases). Synthetic price: an extra row 0.23-0.35 ms a reuse layer against 1.18-1.28 for a one-row block (~7-10.6 ms a verified row over 30 layers, high expert overlap). Store: `same_layer_same_walk` keeps one walk during a verify; one prediction-expiry case remains in the ten row-by-row layers (P7). **Next:** S1e (MODEL, needs Hamed's go and an estimate) with `multi_row=False` as the logits reference, or first the source and index-source layers multi-row (LIGHT). **Needs Hamed:** that choice.
+
 > ## Start here (2026-11-29, 0.92.0): the verify forward, version 1: layer-major and exact; version 2 designed
 >
 > Section 18.291, `docs/D2-BUDGET0-RECORD.md`. Hamed: "Yes, build it". `cachalot.model.verify_forward.verify_rows(rt, token_ids)` runs K positions through the 40 layers layer by layer on the shipped one-row helpers, with per-row shared attention state, per-row Engram prefetch and rollback capture. On a stand-in runtime, against the shipped `_decode_token_impl`: logits, hidden, DSpark hidden and state bit-identical at six starts and K 1-8; rollback continues exactly; a control fails without per-row shared state (11 cases). Not faster by design. Correction: 40 layers, not 43, in the per-row prices (about 7 % lower). **Next (LIGHT):** version 2 for the 30 reuse layers and the MoE (design in the record). **Needs Hamed:** S1e's go once version 2 runs.
@@ -9682,6 +9686,20 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.292 The verify forward, version 2: the reuse layers multi-row (0.93.0) — 2026-11-29
+
+**Goal.** Hamed: "Yes, build V2" (0.92.0's closing question).
+
+**Built.** `src/cachalot/model/verify_rows_blocks.py`: `compressed_reuse_block_rows` (the reuse layer for R positions: `hc_mixes_rows`, `hc_pre_norm_rows`, the fused q/kv projection and wq_b and wo_b through `fp8_linear_rows`, `rms_norm_rows`, new `rope_apply_rows`, the FP8 KV round trip on flattened rows, the ring written in row order after `window_snapshot`, `sparse_attention_decode_rows` over the last row's compressed cache with each row's own top-k and bound, wo_a through `mx.matmul` with R columns, `hc_post_rows`) and `moe_rows_forward` (`route_topk_rows` for the router and the next layer's predictions, one `mx.eval`, one `get_many` for all rows under budget 0 or None and per row otherwise, the shipped drop rescaling per row, each distinct expert once on its rows as a traced chain, per-row route-order sums through a padded gather, the shared expert through `fp8_linear_rows`). `row_exact=True` runs wo_a and the experts one row at a time. `TextDecodeRuntime._decode_reuse_rows` passes the layer's weights; `verify_rows(..., multi_row=True)` (default) uses it for the 30 reuse layers and keeps the rows stacked between consecutive ones; `multi_row=False` is version 1. An FP4 bank or `CACHALOT_PRELAUNCH_SHARED` falls back to `moe_layer_forward` per row; `CACHALOT_FUSED_DECODE=0` falls back to version 1.
+
+**Found on the way.** (1) The S1a attention kernel declared its index pointer `const device`; a one-key index (position 0, one row) lands in constant memory and failed to build: now `auto`. (2) `ResidentExpertStore._advance_decode_pass_locked` reads a repeated layer as a new token, so in the row-by-row layers each row's request expired every earlier row's finished predictions for the next layer; new `same_layer_same_walk` (default off; set and restored by the verify; the existing "same layer twice is a new walk" rule holds outside it). Still open: in a row-by-row layer the first row's request expires a later row's finished prediction aimed at that layer, so budget-0 drops there can exceed sequential decode's (P7) until those layers run all rows at once.
+
+**Measured.** `tests/test_verify_rows_blocks.py` (31): `row_exact` bit-identical to `compressed_reuse_block_decode` with the shipped compiled MoE (outputs, FFN pre-mix, routes, ring) at starts 0, 5, 126, 300, 777, 1000, R 1-8, ratios 2/1, budgets None/0, at DeepSeek's shapes with synthetic weights and a fake store; one store request a layer against R. The default is bit-identical at one row; otherwise most rows are exact, and differing rows sit at 1-3 ulps median and within 2 % of the row's max (MLX wo_a with R columns differs in 1-5 of 8,192 values a row), with all routes unchanged. `tests/test_verify_forward.py` (23): every orchestration and rollback case on both versions, a control with the last row's shared state for every row fails, and the store flag is set during the verify. Full suite 1,458 passed.
+
+**Priced (synthetic, `benchmarks/micro_verify_rows_v2.py`, clean windows).** An extra row on one reuse layer: version 2 0.23-0.35 ms, `row_exact` 0.25-0.43, version 1 1.18-1.28 (x30: ~7-10.6 ms a verified row for version 2). At R 1 version 2 is 0.1-0.3 ms a layer slower than the one-row block (host graph building: 0.44 ms a layer at R 1, 1.04 at R 5 before tracing the expert chain, which saved 0.26 / 0.32 ms a layer by in-process ABBA). Overlap is synthetic (24 live experts), so the real `m` is S1e's.
+
+**Shipped.** The module, the runtime wrapper, the store flag (off by default), the benchmark and tests; nothing in the server calls the verify. No default or decode numerics changed. **Next:** S1e (MODEL, Hamed's go, estimate first) with `multi_row=False` as reference, or the source and index-source layers multi-row first (LIGHT; it also closes the remaining P7 case). **Needs Hamed:** that choice.
 
 ### 18.291 The verify forward, version 1 (0.92.0) — 2026-11-29
 

@@ -1576,6 +1576,37 @@ class TextDecodeRuntime:
             ),
         )
 
+    def _decode_reuse_rows(
+        self,
+        layer_id: int,
+        x: mx.array,
+        pre_mix: mx.array,
+        start_pos: int,
+        compress_kvs: list,
+        topks: list,
+        *,
+        row_exact: bool = False,
+    ):
+        """
+        `_decode_reuse` for R consecutive positions at once (the speculative verify, version 2): x [R, hc, dim], pre_mix
+        [R, hc], each row's own shared compressed KV and top-k. Returns (x, ffn_pre, window ring, per-row routes); see
+        `verify_rows_blocks.compressed_reuse_block_rows`. Not used by decode.
+        """
+        from cachalot.model.verify_rows_blocks import compressed_reuse_block_rows
+
+        return compressed_reuse_block_rows(
+            layer_id,
+            x,
+            start_pos=start_pos,
+            pre_mix=pre_mix,
+            compress_ratio=COMPRESS_RATIO[layer_id],
+            window_cache=self.windows[layer_id],
+            compress_kvs=compress_kvs,
+            topks=topks,
+            row_exact=row_exact,
+            **self._common_block_kwargs(layer_id, compressed=True),
+        )
+
     def _decode_index_source(
         self,
         layer_id: int,

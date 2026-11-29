@@ -313,6 +313,58 @@ rows that chose it (MLX multi-row qmm), each row's expert outputs summed in its 
 `compressed_reuse_block_decode` per row: bit-identical except where MLX multi-row runs (a tolerance there, exact when each
 expert has one row). Then the source and index-source layers.
 
+### The verify forward, version 2, 2026-11-29 (0.93.0): the reuse layers multi-row
+
+Hamed: "Yes, build V2". `src/cachalot/model/verify_rows_blocks.py`: `compressed_reuse_block_rows` and `moe_rows_forward`;
+`TextDecodeRuntime._decode_reuse_rows` wraps the first with the layer's weights; `verify_rows(..., multi_row=True)` (the
+default) runs the 30 reuse layers through it, the ten other layers (0, 1, sources 2/8/14/20, index-only 24/28/32/36) still
+row by row. Built as designed, with these specifics:
+
+* RoPE per row through a new rows kernel (`decode_rows_metal.rope_apply_rows`, the one-row kernel's arithmetic with the
+  row's cos/sin); the FP8 KV round trip on the flattened rows (32-value blocks stay whole).
+* Compressed KV: the kernel reads the last row's published cache, each row through its own top-k and `[:compress_len]` bound;
+  compressed rows below a row's bound are final once written, so every earlier row sees the values its own step would have.
+* Expert store: one `get_many` for all rows' experts when the miss budget is 0 or None (the drops then equal R one-row
+  requests; budget 0 keeps exactly the resident and in-flight ones), per row in row order otherwise; each row's drops rescale
+  its weights as the shipped path does. Each distinct expert runs once on its rows as a traced chain (`mx.compile`, one trace
+  per row count); each row adds its experts in its own route order through a padded gather (an added +0.0 is exact on a sum
+  that started at +0.0). The token trace is not emitted inside a verify.
+* `row_exact=True` runs wo_a and every (row, expert) pair one row at a time.
+* The store: `_advance_decode_pass_locked` read a layer requested again as a new token, so in the row-by-row layers each row's
+  request expired every earlier row's finished predictions for the next layer. `ResidentExpertStore.same_layer_same_walk`
+  (default off; the verify sets it for its duration and restores it) keeps such a repeat in the walk. Still open: in a
+  row-by-row layer, the first row's request for layer L expires a later row's finished prediction aimed at L (its target layer
+  has been requested). Budget-0 drops in those ten layers and the reuse layers after them can therefore exceed sequential
+  decode's until those layers run all rows at once (P7; S1e measures drops against sequential).
+
+**Tested (measured).** `tests/test_verify_rows_blocks.py`, 31 cases, DeepSeek's decode shapes with synthetic weights (random
+E4M3 trunk, BF16 wo_a, 2-bit g128 affine experts in a fake store; under budget 0 every fourth expert is not resident):
+`row_exact` bit-identical to `compressed_reuse_block_decode` (with the shipped compiled MoE) in every row's output, FFN
+pre-mix, route and ring at starts 0, 5, 126 (ring wrap), 300, 777, 1000, R 1-8, ratios 2 and 1, budgets None and 0, with one
+store request for the layer against R; the default bit-identical at one row; the per-row budget path, the runtime wrapper, one
+prefetch list for all rows, RoPE rows bit-identical. `tests/test_verify_forward.py` (23) runs every orchestration and rollback
+case on both versions; a control that hands every row the last row's shared state fails; the store flag is set during the
+verify and restored.
+
+**Default mode drift (measured, same cases, budget 0).** Most rows bit-identical; a row differs when its wo_a column or an
+expert it shares with another row comes out differently from MLX's multi-row product. wo_a with R columns differs from one
+column in 1-5 of 8,192 values a row; the next FP8 quantization absorbs most of it. Differing rows: median 1-3 bf16 ulps, max
+|diff| within 2 % of the row's max |value|, every route unchanged.
+
+**Priced (measured, synthetic, `benchmarks/micro_verify_rows_v2.py`).** One reuse layer at position 1000, six distinct layer
+copies streamed, every expert resident with 24 live experts (so far more overlap between rows than the model's 384 will give),
+clean windows only (a run whose version 1 rose 55-70 % mid-run is excluded at R 4-5):
+
+| | per extra row, a layer | x30 reuse layers |
+|---|---|---|
+| version 1 (one-row blocks) | 1.18-1.28 ms | 35-38 ms |
+| version 2, MLX multi-row | 0.23-0.35 ms | 7-10.6 ms |
+| version 2, `row_exact` | 0.25-0.43 ms | 7.5-13 ms |
+
+At one row version 2 costs 0.1-0.3 ms a layer more than the one-row block (host graph building: 0.44 ms a layer at R 1 and
+1.04 at R 5 before the traced expert chain, which then saved 0.26 / 0.32 ms a layer, in-process ABBA). These are wall times
+with the host included, but the overlap and the trunk cache behaviour are the synthetic ones: S1e prices the real `m`.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.

@@ -468,6 +468,22 @@ def test_the_same_layer_twice_is_a_new_walk(index):
     assert store.predicted_expired == 1
 
 
+def test_a_verify_holds_the_walk_over_a_repeated_layer(index):
+    """`same_layer_same_walk` (set by the speculative verify): the same layer again, once per row, stays in the walk."""
+    store, _ = make_store(slots=8, transient=24)
+    store.same_layer_same_walk = True
+
+    store.get_many([index[(2, 1)]])
+    store.prefetch_decode([index[(3, 4)]])
+    _drain_predictions(store)
+    store.get_many([index[(2, 1)]])
+
+    assert _inflight_keys(store) == {(3, 4)}
+    assert store.predicted_expired == 0
+    store.get_many([index[(1, 1)]])           # a layer going backwards is still a new walk
+    assert store.predicted_expired == 1
+
+
 def test_a_sequence_reset_expires_predictions_explicitly(index):
     """A reset need not produce a backwards layer, so the runtime says so."""
     store, _ = make_store(slots=8, transient=24)

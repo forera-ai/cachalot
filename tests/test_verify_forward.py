@@ -200,6 +200,33 @@ class StandIn:
         return x, pre_mix, ring, route
 
 
+class StandInRows(StandIn):
+    """The stand-in with version 2's multi-row reuse hook: each row runs the stand-in's reuse rule with only the shared
+    compressed KV and top-k the verify hands it for that row."""
+
+    def __init__(self, seed: int = 0) -> None:
+        super().__init__(seed)
+        self.rows_calls = 0
+
+    def _decode_reuse_rows(self, layer_id, x, pre_mix, start_pos, compress_kvs, topks, *, row_exact=False):
+        self.rows_calls += 1
+        saved = self.shared_attn
+        outs, pres, routes = [], [], []
+        for r in range(x.shape[0]):
+            self.shared_attn = SharedAttentionRuntime()
+            self.shared_attn.compress_kv, self.shared_attn.topk_idxs = compress_kvs[r], topks[r]
+            y, p, self.windows[layer_id], route = self._decode_reuse(layer_id, x[r], pre_mix[r], start_pos + r)
+            outs.append(y)
+            pres.append(p)
+            routes.append(route)
+        self.shared_attn = saved
+        return mx.stack(outs), mx.stack(pres), self.windows[layer_id], routes
+
+
+N_REUSE = sum(1 for k in range(tdr.N_LAYERS)
+              if k > 1 and k not in tdr.SOURCE_LAYERS and k not in tdr.INDEX_ONLY_SOURCE_LAYERS)
+
+
 def _embed(token_id, embed, hc_mult):
     return mx.broadcast_to(embed[token_id][None, :], (hc_mult, DM)).astype(mx.bfloat16)
 
@@ -242,10 +269,11 @@ def _sequential(n: int):
     return rt, res
 
 
+@pytest.mark.parametrize("cls", [StandIn, StandInRows])
 @pytest.mark.parametrize("start,k", [(0, 3), (5, 5), (130, 4), (131, 8), (255, 2), (200, 1)])
-def test_verify_equals_sequential_decode(start: int, k: int) -> None:
+def test_verify_equals_sequential_decode(start: int, k: int, cls) -> None:
     ref_rt, ref = _sequential(start + k)
-    rt = StandIn()
+    rt = cls()
     for t in TOKENS[:start]:
         tdr.TextDecodeRuntime._decode_token_impl(rt, t)
     out = verify_rows(rt, TOKENS[start:start + k])
@@ -255,13 +283,16 @@ def test_verify_equals_sequential_decode(start: int, k: int) -> None:
         assert np.array_equal(_bits(out.main_hidden[r]), _bits(ref[start + r].main_hidden)), f"main hidden row {r}"
     for a, b in zip(_state_bits(rt), _state_bits(ref_rt), strict=True):
         assert np.array_equal(a, b)
+    if cls is StandInRows:
+        assert rt.rows_calls == N_REUSE == 30
 
 
+@pytest.mark.parametrize("cls", [StandIn, StandInRows])
 @pytest.mark.parametrize("start,k", [(130, 4), (131, 5), (200, 8)])
-def test_rollback_after_verify_continues_like_plain_decode(start: int, k: int) -> None:
+def test_rollback_after_verify_continues_like_plain_decode(start: int, k: int, cls) -> None:
     _, plain = _sequential(start + k + 140)
     for accepted in range(1, k + 1):
-        rt = StandIn()
+        rt = cls()
         for t in TOKENS[:start]:
             tdr.TextDecodeRuntime._decode_token_impl(rt, t)
         draft = list(TOKENS[start:start + k])
@@ -295,3 +326,43 @@ def test_control_without_per_row_shared_state(monkeypatch) -> None:
         tdr.TextDecodeRuntime._decode_token_impl(rt, t)
     out = vf.verify_rows_impl(rt, TOKENS[131:135], checkpoint=False)
     assert not all(np.array_equal(_bits(out.logits[r]), _bits(ref[131 + r].logits)) for r in range(4))
+
+
+def test_version_one_is_kept(monkeypatch) -> None:
+    rt = StandInRows()
+    for t in TOKENS[:131]:
+        tdr.TextDecodeRuntime._decode_token_impl(rt, t)
+    verify_rows_impl(rt, TOKENS[131:134], multi_row=False)
+    assert rt.rows_calls == 0
+
+
+def test_control_rows_given_the_last_rows_shared_state() -> None:
+    # If the multi-row hook received the last row's shared state for every row, earlier rows would differ.
+    class LastRowOnly(StandInRows):
+        def _decode_reuse_rows(self, layer_id, x, pre_mix, start_pos, compress_kvs, topks, *, row_exact=False):
+            n = x.shape[0]
+            return super()._decode_reuse_rows(layer_id, x, pre_mix, start_pos, [compress_kvs[-1]] * n, [topks[-1]] * n)
+
+    _, ref = _sequential(131 + 4)
+    rt = LastRowOnly()
+    for t in TOKENS[:131]:
+        tdr.TextDecodeRuntime._decode_token_impl(rt, t)
+    out = verify_rows_impl(rt, TOKENS[131:135], checkpoint=False)
+    assert not all(np.array_equal(_bits(out.logits[r]), _bits(ref[131 + r].logits)) for r in range(4))
+
+
+def test_the_store_sees_one_walk_during_a_verify() -> None:
+    seen = []
+
+    class Recording(StandInRows):
+        def _decode_reuse_rows(self, *a, **kw):
+            seen.append(self.expert_store.same_layer_same_walk)
+            return super()._decode_reuse_rows(*a, **kw)
+
+    rt = Recording()
+    rt.expert_store = types.SimpleNamespace(token_trace=None, same_layer_same_walk=False)
+    for t in TOKENS[:20]:
+        tdr.TextDecodeRuntime._decode_token_impl(rt, t)
+    verify_rows_impl(rt, TOKENS[20:23])
+    assert seen and all(seen)
+    assert rt.expert_store.same_layer_same_walk is False

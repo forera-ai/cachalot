@@ -54,7 +54,7 @@ def _rows_kernel(head_dim: int, max_keys: int, n_threads: int = 256):
         uint base_slot = dims[3];
         uint n_heads = dims[4];
         float scale = scale_in[0];
-        const device int* row_idxs = idxs + row * n_keys;
+        auto row_idxs = idxs + row * n_keys;  // auto: a small index input may sit in constant memory
 
         #define KEY_PTR(IDX) ( (uint(IDX) < window) \\
             ? ( ((uint(IDX) + window - base_slot) % window > row && (uint(IDX) + window - base_slot) % window < n_rows) \\

@@ -241,6 +241,9 @@ class ResidentExpertStore:
         # every prediction from the previous walk has expired.
         self._decode_pass = 0
         self._decode_layer = -1
+        # A speculative verify (verify_forward) asks for some layers once per row in a row: with this set, a request
+        # for the layer just requested stays in the same walk. Off outside a verify.
+        self.same_layer_same_walk = False
         self.predicted_expired = 0
         self.predicted_loads = 0
         self.predicted_used = 0
@@ -416,7 +419,7 @@ class ResidentExpertStore:
         sequence, and every prediction issued during the previous walk has
         expired whatever layer it was aimed at.
         """
-        if layer <= self._decode_layer:
+        if layer < self._decode_layer or (layer == self._decode_layer and not self.same_layer_same_walk):
             self._decode_pass += 1
         self._decode_layer = layer
 

@@ -415,3 +415,47 @@ def route_topk_rows(x: mx.array, weight: mx.array, bias: mx.array, *, topk: int 
         output_dtypes=[mx.int32, mx.float32],
     )
     return indices.reshape(rows, topk), weights.reshape(rows, topk), scores.reshape(rows, n_experts)
+
+
+@cache
+def _rope_rows_kernel(inverse: bool):
+    # decode_fused_metal._rope_kernel with the position's cos/sin row chosen per row: same arithmetic per pair.
+    sign = "-" if inverse else ""
+    source = f"""
+        uint i = thread_position_in_grid.x;
+        if (i >= dims[2]) return;
+        uint rope_pairs = dims[0];
+        uint row = i / dims[1];                       // dims[1] = pairs per row
+        uint p = i % rope_pairs;
+        float re = float(x[2 * i]);
+        float im = float(x[2 * i + 1]);
+        float c = cos_rows[row * rope_pairs + p];
+        float s_ = {sign}sin_rows[row * rope_pairs + p];
+        out[2 * i] = T(re * c - im * s_);
+        out[2 * i + 1] = T(re * s_ + im * c);
+    """
+    return mx.fast.metal_kernel(
+        name=f"rope_rows_{'inv' if inverse else 'fwd'}",
+        input_names=["x", "cos_rows", "sin_rows", "dims"],
+        output_names=["out"],
+        source=source,
+        header=HEADER,
+    )
+
+
+def rope_apply_rows(x: mx.array, cos_rows: mx.array, sin_rows: mx.array, *, inverse: bool = False) -> mx.array:
+    """x [R, ..., D] (D even), cos_rows/sin_rows [R, D/2] (row r's position); row r equals
+    decode_fused_metal.rope_apply_1d(x[r], cos_rows[r], sin_rows[r])."""
+    rows, d = x.shape[0], x.shape[-1]
+    n_pairs = x.size // 2
+    per_row = n_pairs // rows
+    out = _rope_rows_kernel(inverse)(
+        inputs=[x.reshape(-1), cos_rows.astype(mx.float32).reshape(-1), sin_rows.astype(mx.float32).reshape(-1),
+                mx.array([d // 2, per_row, n_pairs], dtype=mx.uint32)],
+        template=[("T", x.dtype)],
+        grid=(n_pairs, 1, 1),
+        threadgroup=(min(256, n_pairs), 1, 1),
+        output_shapes=[(x.size,)],
+        output_dtypes=[x.dtype],
+    )[0]
+    return out.reshape(x.shape)
