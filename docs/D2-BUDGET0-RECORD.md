@@ -422,6 +422,60 @@ The summary fits `wall = fixed + m K`, takes B from the sequential arm, and pric
 the run (from 0.94.0's synthetic assembly): m 12.5-21 ms a verified row at 512 tokens, a few ms more at 25k (the indexer
 rows), version 1 and `row_exact` bit-identical, P9 exact.
 
+### S1e results, 2026-12-01 (0.94.2): the verify on 1017
+
+Hamed: "You start it". Two guarded runs, the 1017 checkpoint, internal bank, 16 GiB, DI-1 prefill. Run 1 was the full
+harness at 512 and 25,000 tokens (237 s; peak wired 58.9 GiB, compressor 9.9 GiB, free memory touched 0, pressure 1). Run 2
+reran the draft and P9 phases after two harness fixes, at 512 only (101 s, peak wired 42.1 GiB). Results in
+`benchmarks/results/s1e_verify_run1_20261201.json` and `s1e_verify_p9_draft.json` (not in git).
+
+**Exactness (measured, budget None, K 4).** Version 1 and version 2 `row_exact` are bit-identical to sequential decode in
+every row's logits at both contexts, on the real runtime. Version 2 default: max |diff| 4.51 at 512 and 1.46 at 25k, top-1
+agreeing on every row, KL at most 6.7e-5 and 0.0086. The 25k KL is near the 0.0116 noise level of earlier gates; S1f's
+Pareto gate decides whether the default or `row_exact` serves.
+
+**P9 held (measured).** Verify 5 rows with row 1 or row 4 wrong, roll back, decode 24 + more: the accepted rows and every
+continuation step bit-identical to plain decode, with the row-exact verify. Run 1's check used the default verify and
+failed at step 0 by construction: its rows differ in their last bits already (harness defect, fixed).
+
+**Timing (measured, budget 0, median of 4 alternating rounds, ms):**
+
+| K | seq 512 | v2 512 | row_exact 512 | seq 25k | v2 25k | row_exact 25k |
+|---|---|---|---|---|---|---|
+| 1 | 90.1 | 91.5 | 94.3 | 76.6 | 78.5 | 78.6 |
+| 2 | 179.6 | 120.8 | 126.6 | 159.1 | 103.6 | 103.0 |
+| 3 | 251.3 | 135.5 | 134.8 | 244.1 | 123.2 | 128.6 |
+| 4 | 308.7 | 146.3 | 150.9 | 317.2 | 142.7 | 159.1 |
+| 5 | 412.5 | 171.0 | 182.0 | 384.5 | 154.3 | 171.8 |
+
+Fit: v2 77.7 + 18.4 K at 512, 63.2 + 19.1 K at 25k; `row_exact` 20.0 and 24.2 ms a row. Five rows cost 2.41x (512) and
+2.49x (25k) less than five tokens. At 512, version 2's first calls at a new row count showed outliers up to 480 ms (the traced
+expert chain compiling per row count); the medians exclude them, and a server needs a warm-up.
+
+* **P3 missed high, kill rule not fired:** m 18.4 ms a verified row at a short context (prediction 9-16, kill over 22);
+  19.1 at 25k. The synthetic assembly (12.5-18) was close.
+* **P4 held:** a one-row verify costs +1.4 ms (512) and +1.9 ms (25k) over a decode token (prediction +0 to +8).
+* **P7 held:** dropped experts at K 4, v2 against sequential: 220 against 219 (512), 121 against 116 (25k); -3 to +4 % at
+  every K (prediction +0 to +30 %).
+* **Expert overlap (measured):** each added row shares 20-52 % of its experts with earlier rows at 512 and 40-56 % at 25k.
+
+**Draft (measured).** The draft packs each of its 384 experts (FP4 read from the X10Pro checkpoint, quantized to 2-bit) the
+first time it routes to it; run 1 timed 12 blocks cold, median 421.6 ms. Packed at load (51.0 s, 3.56 GiB): **23.5 ms a
+block** (22.6-26.8, 23 warm blocks).
+
+**D2 price (derived, `B T(d) / (verify(d + 1) + draft)`, S1d's acceptance from 512-token prompts):**
+
+| depth d | 512 v2 | 512 row_exact | 25k v2 | 25k row_exact |
+|---|---|---|---|---|
+| 1 | 1.11x | 1.07x | 1.07x | 1.08x |
+| 2 | 1.30x | 1.31x | 1.20x | 1.16x |
+| 3 | **1.40x** | 1.36x | 1.21x | 1.10x |
+| 4 | 1.32x | 1.25x | **1.23x** | 1.12x |
+
+Above the 10 % stop rule at depth 2-4 at both contexts. P8 (1.35-1.6x at the best K, W1 decode) is S1f's to score; this
+derivation puts short contexts inside it and 25k below it. At 25k the sequential token is cheaper (76.6 ms: fewer drops after
+the long prefill warmed the cache), which lowers the price, and acceptance at 25k is not measured.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.

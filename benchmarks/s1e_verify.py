@@ -17,13 +17,14 @@ length (`--contexts`, default 512 and 25,000 tokens):
 4. **Draft (`--draft`, short context only).** The DSpark draft head (2-bit experts as S1d) timed per block on real hidden
    states: the last unmeasured term of the price.
 
-The summary fits wall = fixed + m K for version 2, prints the sequential token B, and prices D2 with S1d's acceptance:
-`B T(d) / (B + m d + draft)`.
+The summary fits wall = fixed + m K for version 2, prints the sequential token B, and prices D2 with S1d's acceptance from
+the measured round: `B T(d) / (verify(K = d + 1) + draft)`. The draft's experts are packed before it is timed
+(`--no-draft-prewarm` times it cold); `--phases` runs a subset.
 
 Long runs: give Hamed the estimate first. Load ~20 s; a 25k DI-1 prefill ~150-170 s (22k measured 136.5 s at 34 GiB);
 the rest is a few minutes per context.
 
-    cd /Users/hamedprooshani/Projects/deepseek-v41-mac && benchmarks/settle.sh && benchmarks/guarded_run.sh \\
+    cd /Users/hamedprooshani/Projects/deepseek-v41-mac && benchmarks/settle.sh --budget-gib 16 && benchmarks/guarded_run.sh \\
       --budget-gib 16 --max-seconds 3600 --tag s1e -- env \\
       CACHALOT_MODEL_PATH=/Volumes/X10Pro/Flash4-1/DeepSeek-V4.1-Flash-1017 \\
       CACHALOT_EXPERT_BANK=/Users/hamedprooshani/DeepSeek-V4.1-Flash-1017-q2g128 \\
@@ -121,8 +122,10 @@ def exactness(rt, first: int, k: int) -> dict:
     return out
 
 
-def rollback_check(rt, first: int, k: int, n_after: int, accepted_list: list[int]) -> dict:
-    """P9: verify K rows with row `a` wrong, roll back to a, decode n_after more; compare with plain decode."""
+def rollback_check(rt, first: int, k: int, n_after: int, accepted_list: list[int], *, row_exact: bool = True) -> dict:
+    """P9: verify K rows with row `a` wrong, roll back to a, decode n_after more; compare with plain decode. The verify is
+    `row_exact` by default: the default verify's MLX multi-row rows differ from sequential decode in their last bits, so a
+    bit-for-bit comparison of what follows would test those bits, not the rollback."""
     total = k + n_after
     ckpt0 = take_checkpoint(rt, total)
     plain_fed, plain_logits = sequential(rt, first, total)
@@ -132,7 +135,7 @@ def rollback_check(rt, first: int, k: int, n_after: int, accepted_list: list[int
         draft = list(plain_fed[:k])
         vocab = int(rt._global("head.weight").shape[0])
         draft[a] = (draft[a] + 1) % vocab  # a token the model did not produce
-        res = verify_rows(rt, draft)
+        res = verify_rows(rt, draft, row_exact=row_exact)
         same_rows = all(np.array_equal(_bits(res.logits[r]), _bits(plain_logits[r])) for r in range(a))
         rollback(rt, res.checkpoint, a)
         _, after = sequential(rt, plain_fed[a], n_after + (k - a), forced=plain_fed[a:])
@@ -200,11 +203,16 @@ def fit(rows: list[int], ms: list[float]) -> tuple[float, float]:
     return float(fixed), float(m)
 
 
-def price(b_ms: float, m_ms: float, draft_ms: float | None) -> dict:
+def price(b_ms: float, round_ms: dict[int, float], draft_ms: float | None) -> dict:
+    """D2 speed-up by verified depth d from measured times: a round is one verify of K = d + 1 rows (the last emitted token
+    and d drafted) plus one draft block, and yields T(d) tokens; plain decode yields one token per B."""
     out = {}
     for d, t in ACCEPT_T.items():
-        draft = draft_ms if draft_ms is not None else float("nan")
-        out[str(d)] = b_ms * t / (b_ms + m_ms * d + draft) if not math.isnan(draft) else None
+        k = d + 1
+        if draft_ms is None or math.isnan(draft_ms) or k not in round_ms:
+            out[str(d)] = None
+        else:
+            out[str(d)] = b_ms * t / (round_ms[k] + draft_ms)
     return out
 
 
@@ -225,6 +233,19 @@ def timing(rt, first: int, rows: list[int], reps: int, log=print) -> dict:
         if k > 1:
             out[str(k)]["overlap"] = overlap(rt, fed)
     return out
+
+
+def prewarm_draft(draft) -> float:
+    """Pack every draft expert (FP4 read from the checkpoint, quantized to 2-bit) before timing, as a server would at
+    load: the draft otherwise packs each expert the first time it routes to it, and a short timing pays that instead of the
+    block. Returns the seconds it took."""
+    from cachalot.model.dspark_draft import N_MTP_LAYERS, N_ROUTED_EXPERTS
+
+    t0 = perf_counter()
+    for stage in range(N_MTP_LAYERS):
+        for expert_id in range(N_ROUTED_EXPERTS):
+            draft._quantized_expert(stage, expert_id)
+    return perf_counter() - t0
 
 
 def draft_timing(rt, draft, first_result, n_blocks: int) -> tuple[dict, int]:
@@ -258,7 +279,10 @@ def main() -> None:
     ap.add_argument("--warm-tokens", type=int, default=8)
     ap.add_argument("--decode-miss-budget", default="0", help="the timing phase's budget ('off' = exact)")
     ap.add_argument("--draft", action="store_true", help="also time the DSpark draft head (short context)")
-    ap.add_argument("--draft-blocks", type=int, default=12)
+    ap.add_argument("--draft-blocks", type=int, default=24)
+    ap.add_argument("--no-draft-prewarm", action="store_true", help="time the draft cold (packing experts as it routes)")
+    ap.add_argument("--phases", default="exactness,rollback,timing",
+                    help="comma list of exactness, rollback, timing (draft runs with --draft)")
     ap.add_argument("--text-file", default="docs/HANDOFF.md", help="prompt text (cold text: not one an earlier arm read)")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
@@ -279,6 +303,7 @@ def main() -> None:
               f"wired {rt.mlx_wired_limit_bytes / 2**30:.1f} GiB)", flush=True)
         enc = load_official_encoding(MODEL_PATH)
         draft = None
+        phases = set(args.phases.split(","))
         if args.draft:
             from cachalot.model.dspark_draft import DSparkDraft
             from quant_affine import quantize_2bit
@@ -287,6 +312,10 @@ def main() -> None:
                                      head_weight=rt._global("head.weight"), rope_cos=rt.sliding_rope_cos,
                                      rope_sin=rt.sliding_rope_sin, expert_quantizer=quantize_2bit, expert_bits=2,
                                      expert_group=128)
+            if not args.no_draft_prewarm:
+                payload["draft_prewarm_s"] = prewarm_draft(draft)
+                print(f"draft experts packed in {payload['draft_prewarm_s']:.1f} s "
+                      f"({draft.resident_expert_bytes() / 2**30:.2f} GiB)", flush=True)
         for ci, n_ctx in enumerate(contexts):
             print(f"\n=== context {n_ctx} tokens ===", flush=True)
             rt.reset()
@@ -315,13 +344,18 @@ def main() -> None:
             first = _argmax(warm[-1])
 
             rt.expert_store.decode_miss_budget = None
-            entry["exactness"] = exactness(rt, first, args.exact_rows)
-            print(f"exactness (budget None, K {args.exact_rows}): {entry['exactness']}", flush=True)
+            if "exactness" in phases:
+                entry["exactness"] = exactness(rt, first, args.exact_rows)
+                print(f"exactness (budget None, K {args.exact_rows}): {entry['exactness']}", flush=True)
             k = max(rows)
-            entry["rollback"] = rollback_check(rt, first, k, args.rollback_tokens, [1, k - 1])
-            print(f"rollback (budget None, K {k}): {entry['rollback']}", flush=True)
+            if "rollback" in phases:
+                entry["rollback"] = rollback_check(rt, first, k, args.rollback_tokens, [1, k - 1])
+                print(f"rollback (budget None, K {k}, row_exact verify): {entry['rollback']}", flush=True)
 
             rt.expert_store.decode_miss_budget = budget
+            if "timing" not in phases:
+                payload["contexts"][str(n_ctx)] = entry
+                continue
             print(f"timing (budget {budget}):", flush=True)
             entry["timing"] = timing(rt, first, rows, args.reps)
             seq1 = entry["timing"][str(rows[0])]["median_ms"]["sequential"] / rows[0]
@@ -330,7 +364,9 @@ def main() -> None:
             d_ms = payload["contexts"].get(str(contexts[0]), {}).get("draft", {}).get("median_ms") if ci else \
                 entry.get("draft", {}).get("median_ms")
             entry["summary"] = {"B_ms": seq1, "v2_fixed_ms": fixed, "v2_m_ms": m, "row_exact_fixed_ms": fixed_x,
-                                "row_exact_m_ms": m_x, "draft_ms": d_ms, "d2_price_by_depth": price(seq1, m, d_ms)}
+                                "row_exact_m_ms": m_x, "draft_ms": d_ms,
+                                "d2_price_by_depth": price(seq1, {r: entry["timing"][str(r)]["median_ms"]["v2"] for r in rows},
+                                                           d_ms)}
             print(f"summary: {entry['summary']}", flush=True)
             payload["contexts"][str(n_ctx)] = entry
 

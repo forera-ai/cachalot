@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.94.2 (2026-12-01)
+
+HANDOFF "Start here (2026-12-01, 0.94.2)" and section 18.295; `docs/D2-BUDGET0-RECORD.md` S1e results. Measurement and instrument fixes; no runtime code, default or numerics changed.
+
+### Measured
+- S1e on 1017 (16 GiB, budget 0): a K-row verify costs 91.5 / 120.8 / 135.5 / 146.3 / 171.0 ms at K 1-5 against 90.1-412.5 ms for K tokens at 512 tokens of context, and 78.5-154.3 against 76.6-384.5 at 25k. Version 1 and `row_exact` are bit-identical to sequential decode at both contexts; the default's top-1 agrees on every row (KL up to 0.0086 at 25k). Rollback after a wrong row continues bit-identically on the real runtime (P9). The verify drops as many experts as sequential decode (P7). The warm DSpark draft is 23.5 ms a block. D2 prices at about 1.40x at depth 3 for a short context and 1.21-1.23x at 25k (derived).
+
+### Fixed
+- `benchmarks/s1e_verify.py`: the rollback check uses the row-exact verify (the default's MLX rows are not bit-identical, so a bit-for-bit continuation check tested those bits); the draft's experts are packed before it is timed (cold packing made the first run's draft 421.6 ms a block); the price uses the measured verify of d + 1 rows instead of the linear fit; `--phases` runs a subset; the documented command passes the run's budget to `settle.sh`.
 ## 0.94.1 (2026-11-29)
 
 HANDOFF "Start here (2026-11-29, 0.94.1)" and section 18.294; `docs/D2-BUDGET0-RECORD.md` S1e. An instrument; no runtime code, default or numerics changed.

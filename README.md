@@ -306,6 +306,8 @@ The same configuration as a benchmark, with a colder working set than a conversa
 token (5.90 tok/s)** at an 83.5 % hit rate, reading 627 MiB per token, drive busy 55 % of decode,
 reproducible to ±0.3 %.
 
+**0.94.2 (2026-12-01): S1e measured on 1017.** A five-row verify costs 171 ms against 412 ms for five tokens (154 against 385 at 25k), bit-identical in its row-exact mode, with the same expert drops and an exact rollback; the warm draft is 23.5 ms a block. Speculative decoding prices at ~1.40x short and ~1.2x at 25k (derived; HANDOFF 18.295).
+
 **0.94.1 (2026-11-29): S1e instrument.** `benchmarks/s1e_verify.py` measures the verify on the real model (exactness, rollback, timing, drops, overlap, draft); not yet run (HANDOFF 18.294).
 
 **0.94.0 (2026-11-29): the verify forward, all layers multi-row.** Source, index-only source and sliding layers and the head join the reuse layers; `row_exact` stays bit-identical to the shipped blocks. Synthetic assembled cost ~12.5-18 ms a verified row with host time included, D2 ~1.37-1.60x before the real model's expert overlap (HANDOFF 18.293).

@@ -1,11 +1,12 @@
-# Next-session prompt — **v340**, written 2026-11-29
+# Next-session prompt — **v341**, written 2026-12-01
 
 **This is the file to paste.** `docs/NEXT-SESSION-PROMPT.md` is always current; superseded ones live in
 `docs/next-session-prompts/`.
 
 | version | written | produced by | what changed |
 |---|---|---|---|
-| **v340** | 2026-11-29 | Hamed: "Yes, write it" | **0.94.1: `benchmarks/s1e_verify.py` written and tested on the stand-in (exactness at budget None, P9 rollback, K 1-5 timing at budget 0 with drops and overlap, draft timing, fit and D2 price); not run. Estimate ~8-12 min at 16 GiB, ~45 GiB available.** §18.294 |
+| **v341** | 2026-12-01 | Hamed: "You start it" | **0.94.2: S1e on 1017: verify 91.5-171.0 ms at K 1-5 against 90.1-412.5 for K tokens (512), 78.5-154.3 against 76.6-384.5 (25k); v1 and row_exact bit-identical; P9 exact on the real runtime; P7 drops equal; warm draft 23.5 ms. D2 ~1.40x short, ~1.2x at 25k (derived). P3 missed high (m 18.4), P4/P7/P9 held.** §18.295 |
+| v340 | 2026-11-29 | Hamed: "Yes, write it" | **0.94.1: `benchmarks/s1e_verify.py` written and tested on the stand-in (exactness at budget None, P9 rollback, K 1-5 timing at budget 0 with drops and overlap, draft timing, fit and D2 price); not run. Estimate ~8-12 min at 16 GiB, ~45 GiB available.** §18.294 |
 | v339 | 2026-11-29 | Hamed: "Source layers first" | **0.94.0: the verify runs every layer and the head multi-row (source: compressor, indexer and cache write per row inside; index-only source; sliding 0/1); `row_exact` bit-identical to the shipped one-row blocks including per-row state (53 + 24 cases). Synthetic assembled ~12.5-18 ms a verified row with host time; D2 ~1.37-1.60x at d 3-4.** §18.293 |
 | v338 | 2026-11-29 | Hamed: "Yes, build V2" | **0.93.0: verify forward version 2: the 30 reuse layers run all rows in one call (`verify_rows_blocks`, `verify_rows(..., multi_row=True)`); `row_exact` bit-identical to the shipped block at DeepSeek's shapes (31 + 23 cases); an extra row 0.23-0.35 ms a reuse layer against 1.18-1.28 (synthetic). Store `same_layer_same_walk` holds one walk during a verify; one P7 expiry case open in the row-by-row layers.** §18.292 |
 | v337 | 2026-11-29 | Hamed: "Yes, build it" | **0.92.0: verify forward version 1 (`verify_forward.verify_rows`): layer-major K rows on the shipped one-row helpers with per-row shared state, Engram prefetch and rollback capture; bit-identical to the shipped `_decode_token_impl` on a stand-in (11 cases); not faster by design. Version 2 designed. Correction: 40 layers, not 43.** §18.291 |
@@ -301,6 +302,10 @@
 | v47 | 2026-09-25 | Hamed asked for the v44-v46 levers planned, built, measured and documented | **0.18.0: GLM prefill 60 to 90 tok/s, bit-identical (a store path that never evicts, plus the next layer read early), GLM's missing MLX buffer-cache cap added, GLM disk snapshots (a restart reuses the system block). DeepSeek: an `iostat` trace shows prefill is not read-bound on either drive; the lookahead A/B drowned in a 124-to-200 s drift across back-to-back prefills.** §17.1, §15.13 |
 | v46 | 2026-09-25 | Hamed asked for GLM-5.3-Flash on Cachalot | 0.17.0: GLM through `serve-glm.sh` / `chat-glm.sh`. §17 |
 | v45 | 2026-09-24 | same as v47, one day earlier | 0.16.0: disk snapshot store by last use; lookahead and local compression closed. §15.12 |
+
+## First jobs (v341): S1f, speculation in the server (needs Hamed's go)
+
+Read HANDOFF 18.295, the record's S1e results, `verify_forward.py`, `spec_rollback.py`, `dspark_draft.py`, the server's decode loop (`generation.py` and the server module), and `benchmarks/pareto.py`. **New in 0.94.2:** the verify pays on the real model; D2 ~1.40x short and ~1.2x at 25k (derived); warm draft 23.5 ms. **First (LIGHT, after Hamed's go):** design S1f in the record (predictions first): a speculation loop behind an off-by-default knob (`CACHALOT_DSPARK_SPECULATE=depth`). It packs the draft at load, warms each row count, drafts, verifies d + 1 rows, accepts the longest matching prefix (greedy) or uses speculative sampling at T > 0, and rolls back. The tool-exact path stays plain. Test it on the stand-in. **Then (MODEL):** W1 decode live at depth 2-4 (P8), and `pareto.py` for v2 default against `row_exact` and plain budget 0. The default is Hamed's call. **Rules kept:** v340's.
 
 ## First jobs (v340): run S1e (needs Hamed's go)
 

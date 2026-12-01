@@ -77,7 +77,7 @@ def test_rollback_check_sees_a_broken_rollback(monkeypatch) -> None:
 def test_fit_and_price() -> None:
     fixed, m = s1e.fit([1, 2, 3, 4], [90.0, 102.0, 114.0, 126.0])
     assert abs(fixed - 78.0) < 1e-6 and abs(m - 12.0) < 1e-6
-    p = s1e.price(90.0, 12.0, 20.0)
-    assert abs(p["3"] - 90.0 * 2.63 / (90.0 + 36.0 + 20.0)) < 1e-9
-    assert s1e.price(90.0, 12.0, None)["3"] is None
+    p = s1e.price(90.0, {2: 120.0, 4: 146.0}, 23.5)
+    assert abs(p["3"] - 90.0 * 2.63 / (146.0 + 23.5)) < 1e-9 and abs(p["1"] - 90.0 * 1.78 / (120.0 + 23.5)) < 1e-9
+    assert p["2"] is None and s1e.price(90.0, {4: 146.0}, None)["3"] is None
     assert np.isfinite(mx.array(1.0).item())

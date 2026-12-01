@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-12-01, 0.94.2): S1e measured: the verify pays; D2 ~1.40x short, ~1.2x at 25k (derived)
+>
+> Section 18.295, `docs/D2-BUDGET0-RECORD.md` S1e results. Hamed: "You start it". On 1017 (16 GiB, budget 0): a K-row verify 91.5-171.0 ms at K 1-5 against 90.1-412.5 for K tokens (512 context), 78.5-154.3 against 76.6-384.5 (25k); v1 and `row_exact` bit-identical; default top-1 identical, KL up to 0.0086 at 25k; P9 rollback exact on the real runtime; P7 drops equal; warm draft 23.5 ms a block (packing 51 s, 3.56 GiB). P3 missed high (m 18.4, kill rule not fired), P4/P7/P9 held. **Next:** S1f, a server speculation knob (off by default) measured live (P8) and through the Pareto gate (v2 default against `row_exact`). **Needs Hamed:** go for S1f.
+
 > ## Start here (2026-11-29, 0.94.1): the S1e instrument is written; the run needs Hamed's go
 >
 > Section 18.294. Hamed: "Yes, write it". `benchmarks/s1e_verify.py`: exactness at budget None (sequential against verify v1, v2 `row_exact`, v2), the P9 rollback continuation, timing at budget 0 for K 1-5 in alternating order with drops (P7) and expert overlap, optional draft timing, and the fit and D2 price. Tested on the stand-in (4 cases). **Next (MODEL):** the run, about 8-12 min at 16 GiB (needs ~45 GiB available; 49 were free at writing). **Needs Hamed:** the go.
@@ -9694,6 +9698,22 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.295 S1e: the verify on 1017 (0.94.2) — 2026-12-01
+
+**Goal.** Hamed: "You start it" (after "check again the local machine's state and prepare it"). Machine at start: 52.9 GiB available, no swap, no runtime, X10Pro mounted, bank verified, GPU sysctl at default after a reboot; the first attempt (2026-11-29) never ran because `settle.sh` waited for its default 36 GiB budget (fixed in the documented command).
+
+**Runs.** Run 1, full harness, 512 and 25,000 tokens: 237 s, peak wired 58.9 GiB, compressor 9.9 GiB, free memory touched 0, pressure 1, no swap. Run 2, draft and P9 phases at 512 after fixes: 101 s, peak wired 42.1 GiB.
+
+**Measured.** Exactness at budget None: v1 and `row_exact` bit-identical to sequential at both contexts; default top-1 on every row, KL ≤ 6.7e-5 (512) and ≤ 0.0086 (25k). P9: rollback after a wrong row at 1 or 4 continues bit-identically (row-exact verify). Timing at budget 0 (median of 4 alternating rounds): verify 91.5 / 120.8 / 135.5 / 146.3 / 171.0 ms at K 1-5 against 90.1 / 179.6 / 251.3 / 308.7 / 412.5 sequential (512); 78.5 / 103.6 / 123.2 / 142.7 / 154.3 against 76.6 / 159.1 / 244.1 / 317.2 / 384.5 (25k). Fit 77.7 + 18.4 K and 63.2 + 19.1 K; `row_exact` 20.0 and 24.2 ms a row. Drops equal sequential (-3 to +4 %); rows share 20-56 % of experts. Warm draft 23.5 ms a block once all 384 experts are packed (51.0 s at load, 3.56 GiB); cold, 421.6 ms.
+
+**Scored.** P3 missed high (18.4 against 9-16; kill over 22 not fired). P4 held (+1.4 / +1.9 ms). P7 held. P9 held on the real runtime.
+
+**Derived.** D2 = B T(d) / (verify(d + 1) + draft): 1.30 / 1.40 / 1.32x at d 2-4 for 512 tokens, 1.20 / 1.21 / 1.23x at 25k (`row_exact` 1.25-1.36x and 1.10-1.16x). Acceptance is S1d's (512-token prompts) at both contexts.
+
+**Harness defects found and fixed (0.94.2).** The P9 check used the default verify, whose rows already differ in their last bits; it now uses `row_exact`. The draft was timed cold (each expert packed on first route), so it is now packed at load first. The price used B + m d with the fit's 77.7 ms intercept; it now uses the measured verify of d + 1 rows. Also new: `--phases`. The settle budget in the documented command is fixed.
+
+**Shipped.** Measurements and harness fixes; no runtime code or default changed. **Next:** S1f: the speculation loop in the server (draft packed at load, warm-up of each row count, verify depth 3, rollback), off by default. It is measured live on W1 decode (P8) and gated with `pareto.py`: default v2 against `row_exact`, because the 25k KL sits near noise. **Needs Hamed:** go for S1f.
 
 ### 18.294 The S1e instrument (0.94.1) — 2026-11-29
 
