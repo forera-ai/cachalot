@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.95.0 (2026-12-01)
+
+HANDOFF "Start here (2026-12-01, 0.95.0)" and section 18.296; `docs/D2-BUDGET0-RECORD.md` S1f record. A new knob, off by default; with it unset no decode output, default or numerics changes.
+
+### Added
+- `CACHALOT_DSPARK_DEPTH=d` (1-5, default 0 = off): DSpark speculative decoding in `generation.stream_tokens`, the loop behind the chat and completions APIs (`cachalot.model.speculation`). At load (`speculation.attach`, from `cli serve`): the checkpoint's DSpark draft with every expert packed to 2-bit, a verify warm-up at every row count, `capture_main_hidden` on. A round drafts d tokens, verifies the pending token and the drafts in one forward of d + 1 rows (`verify_forward.verify_rows`; version 2 by default, `CACHALOT_DSPARK_ROW_EXACT=1` row-exact), accepts by the processed logits plain decode samples from (greedy: argmax; temperature above 0: speculative sampling for a deterministic draft), and rolls the rest back. Cancel and a changed miss budget end a round at that token; stop, length and cancel leave the state the plain loop leaves. While the miss budget is None (tool-call blocks, the exact path) the loop decodes plain. Server log: a `[spec]` line after each reply; `/v1/stats` gains `speculation`.
+- `generation.shape_logits`: the processed logits `sample_logits` draws from (penalties, temperature, top-k, top-p), split out with unchanged ops and RNG draws.
+- `prepare_prompt(on_result=...)`: every prefill and `finish_decoder` result, for the draft's window.
+- `TextDecodeRuntime.finish_decoder` returns the main hidden rows of the tail it runs when `capture_main_hidden` is set, and an encoder-only prefill no longer refuses that flag (the encoder half never reaches layers 37-39).
+- `benchmarks/s1f_spec.py`: S1f on the model in process (F3 exactness on the exact path, P8/F5 speed and acceptance at 512 tokens ABBA, F4 at 25k from one snapshot, F6 memory); not run yet.
+- `benchmarks/pareto.py`: `"verify_rows": K` (teacher forcing through the verify, `"row_exact"`) and `"dspark_depth": d` (the battery through the speculation loop); `benchmarks/pareto_arms.s1f.json` (F7).
+- `tests/test_speculation.py` (65): greedy speculation equals the plain loop in tokens, final logits and state at depths 1-5 with wrong drafts at every index; stops, length limits, cancels and a lifted miss budget inside a round; the draft's window records every kept position and no rejected one; penalties; a snapshot start; through `stream_tokens`; temperature acceptance follows the target distribution (chi-square); Pareto teacher forcing through the verify lines up with plain.
+
+### Changed
+- `benchmarks/quant_affine.py` moved to `cachalot.storage.quant_affine` (the server's draft packs its experts with `quantize_2bit`); the old module name is an alias.
+
 ## 0.94.2 (2026-12-01)
 
 HANDOFF "Start here (2026-12-01, 0.94.2)" and section 18.295; `docs/D2-BUDGET0-RECORD.md` S1e results. Measurement and instrument fixes; no runtime code, default or numerics changed.

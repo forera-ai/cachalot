@@ -25,6 +25,10 @@ kernel (18.3), the one that cut its per-token overhead and measured it to 64k (1
 (18.1), and the one that added it as a third model (18).**
 The first block below is new; the blocks after it still hold.
 
+> ## Start here (2026-12-01, 0.95.0): S1f built: speculation in the server behind `CACHALOT_DSPARK_DEPTH` (off); model runs need memory
+>
+> Section 18.296, `docs/D2-BUDGET0-RECORD.md` S1f record. Hamed: "Yes, start S1f". `cachalot.model.speculation`: draft d tokens, verify d + 1 rows, accept by the processed logits (greedy argmax; speculative sampling at T > 0), roll back; cancel or a lifted miss budget ends a round there; the exact path (tool-call blocks) stays plain. Stand-in: identical to the plain loop in tokens, logits and state (F1), temperature distribution exact (F2); 65 cases. Harness `benchmarks/s1f_spec.py` (F3 exact, P8/F5 W1 speed, F4 25k, F6 memory) and Pareto F7 arms written, not run: a 35 GiB `llama-server` left ~23 GiB available (guard needs 45 at 16 GiB). **Next (MODEL):** `s1f_spec.py` ~15 min, then the F7 Pareto sweep ~40 min. **Needs Hamed:** memory freed and the go.
+
 > ## Start here (2026-12-01, 0.94.2): S1e measured: the verify pays; D2 ~1.40x short, ~1.2x at 25k (derived)
 >
 > Section 18.295, `docs/D2-BUDGET0-RECORD.md` S1e results. Hamed: "You start it". On 1017 (16 GiB, budget 0): a K-row verify 91.5-171.0 ms at K 1-5 against 90.1-412.5 for K tokens (512 context), 78.5-154.3 against 76.6-384.5 (25k); v1 and `row_exact` bit-identical; default top-1 identical, KL up to 0.0086 at 25k; P9 rollback exact on the real runtime; P7 drops equal; warm draft 23.5 ms a block (packing 51 s, 3.56 GiB). P3 missed high (m 18.4, kill rule not fired), P4/P7/P9 held. **Next:** S1f, a server speculation knob (off by default) measured live (P8) and through the Pareto gate (v2 default against `row_exact`). **Needs Hamed:** go for S1f.
@@ -9698,6 +9702,53 @@ launch per expert instead of three (small; prefill is read-bound). 7. M12.
 
 **Kind.** Engineering (a default on a prior research result).
 
+
+### 18.296 S1f built: DSpark speculation in the server, off by default (0.95.0) — 2026-12-01
+
+**Goal.** Hamed: "Yes, start S1f": design (predictions first), build and stand-in tests, then the model runs with an estimate.
+
+**Record.** `docs/D2-BUDGET0-RECORD.md` S1f, written before the code: F1 (stand-in greedy identical), F2 (temperature distribution), F3 (1017 exact path identical), P8 (W1 1.35-1.6x), F4 (W6 1.1-1.3x), F5 (2.4-2.9 tokens a round), F6 (+4.0-4.6 GiB), F7 (v2 inside the Pareto noise band of `row_exact`).
+
+**Built.** `cachalot.model.speculation.Speculator.decode`, called by `generation.stream_tokens` when `rt.speculator` is set (`cli serve` sets it with `CACHALOT_DSPARK_DEPTH`):
+* **Round:** draft d tokens from the main hidden row that produced the pending token. Verify `[pending] + drafts` in one forward (`verify_rows`, v2 or `CACHALOT_DSPARK_ROW_EXACT=1`). Walk the rows with `generation.shape_logits`, the same processed logits `sample_logits` draws from (penalties included):
+  * **Greedy:** argmax.
+  * **Temperature above 0:** accept with p(draft); on a rejection sample p with the draft removed.
+* **Rollback:** keep the rows whose tokens plain decode would have fed.
+* **Ends a round early:** cancel and a changed miss budget, both checked after each yielded token. The tool-exact lift therefore never emits a row the verify ran under budget 0.
+* **Leaves the plain loop's state:** stop does not feed the stop token; length and cancel feed the pending token by a last `decode_token`.
+* **Exact path:** a budget of None (tool-call blocks, `off`) takes plain steps, because every verified row would read its misses (18.56). `exact_path_plain = False` lifts this for F3 and F7.
+* **Draft window** (`DSparkDraft.observe`) receives:
+  * the last 128 rows of every prefill and `finish_decoder` result (`prepare_prompt(on_result=...)`; `finish_decoder` now returns its tail's main hidden rows, and encoder-only prefill accepts `capture_main_hidden`);
+  * the kept verify rows;
+  * the plain steps' rows.
+
+  It is reset only when nothing was reused.
+* **Load** (`speculation.attach`): the draft with every expert packed by `quantize_2bit` (moved to `cachalot.storage.quant_affine`), a verify at each row count 1 .. d + 1 (version 2 compiles per row count), then a reset.
+* **Logs:** a `[spec]` line per reply, `/v1/stats.speculation`, and Lab brief 0.95.0.
+
+**Tested (stand-in, `tests/test_speculation.py`, 65).** The stand-in runtime of `test_verify_forward` (real `verify_rows`, `rollback`, v2 rows hooks) and an oracle draft wrong at chosen block indices.
+* **Same as plain decode** in tokens, final logits and state (indexer K cut at its read bound):
+  * depths 1-5 with wrong drafts at every index;
+  * length limits 1-7, stop tokens at reply indices 0-9, cancels after 1-6 tokens;
+  * frequency penalty with no-repeat n-grams;
+  * a snapshot-shaped start without main hidden;
+  * through `stream_tokens`.
+* **Draft window:** every observation equals plain decode's main hidden row at that position, and every kept position from the prompt's last row on is recorded.
+* **Lifted budget:** after the lift no emitted token came from a forward under the old budget, and only plain steps run.
+* **Temperature:** the emitted token's frequencies match the processed target (chi-square, 4,000 trials, three draft/top-p cases), and acceptance equals p(draft).
+* **Pareto:** teacher forcing through the verify at K 1/3/4 gives plain decode's log-probabilities position for position.
+* **Scored:** F1 and F2 held on the stand-in.
+
+**Not run.** The model harness `benchmarks/s1f_spec.py` has five phases:
+* load ~20 s;
+* attach ~60 s;
+* F3 exact, ~4-5 min;
+* P8/F5 speed, 4 prompts ABBA x 128 tokens at budget 0 and 0.6, ~4 min;
+* F4 at 25k, ~4 min.
+
+That makes ~15 min at 16 GiB, peak wired ~63 GiB. The Pareto F7 sweep (`pareto_arms.s1f.json`, 4 arms at 16 GiB, battery through the loop) is ~40 min. At writing, a 35 GiB `llama-server` (Unsloth, Hamed's) left ~23 GiB available against the guard's 45; the GPU sysctl was at its default after a reboot.
+
+**Shipped.** 0.95.0, knob off; no default or numerics changed. **Next:** the two runs, then P8 live through `serve.sh` at 48 GiB. **Needs Hamed:** memory freed (the `llama-server`) and the go.
 
 ### 18.295 S1e: the verify on 1017 (0.94.2) — 2026-12-01
 

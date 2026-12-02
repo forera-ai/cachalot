@@ -2487,8 +2487,10 @@ class TextDecodeRuntime:
 
         start_pos = self.position
 
-        if encoder_only and (image_rows is not None or self.capture_main_hidden):
-            raise ValueError("encoder_only prefill is text-only and does not capture the MTP hidden")
+        if encoder_only and image_rows is not None:
+            # The encoder half (layers 0-19) never reaches the MTP target layers 37-39; with capture_main_hidden set,
+            # finish_decoder() returns the main hidden rows of the tail it runs (0.95.0, the DSpark loop).
+            raise ValueError("encoder_only prefill is text-only")
         if not encoder_only and self._deferred is not None:
             raise RuntimeError("finish_decoder() must run before another full prefill")
 
@@ -2902,7 +2904,7 @@ class TextDecodeRuntime:
                 st = SimpleNamespace(
                     shared_topk_by_token=None,
                     layer20_candidates_by_token=None,
-                    main_hiddens=None,
+                    main_hiddens=[] if self.capture_main_hidden else None,
                     hash_rows_by_token=None,
                     engram_mask=None,
                     image_mask=None,
@@ -2919,14 +2921,16 @@ class TextDecodeRuntime:
                     norm_eps=NORM_EPS,
                     head_chunk_size=self.head_chunk_size,
                 )
-                mx.eval(hidden, logits)
+                # rows p0 .. end - 1 of layers 37-39's input, when capture_main_hidden is set (the DSpark draft's window)
+                main_hidden = mx.concatenate(st.main_hiddens, axis=-1) if st.main_hiddens else None
+                mx.eval(hidden, logits, *(() if main_hidden is None else (main_hidden,)))
                 self._deferred = None
                 return DecodeResult(
                     logits=logits,
                     hidden=hidden,
                     routes=tuple(routes),
                     position=end - 1,
-                    main_hidden=None,
+                    main_hidden=main_hidden,
                 )
             finally:
                 WINDOW_FLOOR.set(0)

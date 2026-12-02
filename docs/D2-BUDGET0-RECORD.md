@@ -476,6 +476,62 @@ Above the 10 % stop rule at depth 2-4 at both contexts. P8 (1.35-1.6x at the bes
 derivation puts short contexts inside it and 25k below it. At 25k the sequential token is cheaper (76.6 ms: fewer drops after
 the long prefill warmed the cache), which lowers the price, and acceptance at 25k is not measured.
 
+### S1f record, 2026-12-01 (0.95.0): the speculation loop in the server, predictions before the build
+
+Hamed: "Yes, start S1f". Written before any S1f code.
+
+**Intervention.** `CACHALOT_DSPARK_DEPTH=d` (default 0 = off, 1-5) in `stream_tokens`, the loop behind the chat and
+completions APIs. At load: the DSpark draft (dense tensors, then all 384 experts packed to 2-bit as S1d and S1e did), one
+verify at every row count 1 .. d + 1 to compile version 2's traced chains, and `capture_main_hidden` on. Per round:
+
+1. Draft d tokens from the main hidden state of the row that produced the pending token.
+2. Verify the pending token and the d drafts in one forward of d + 1 rows. This is version 2 by default;
+   `CACHALOT_DSPARK_ROW_EXACT=1` runs it row-exact.
+3. Walk the rows in order and accept each draft or replace it:
+   * **Greedy:** a draft is accepted when it equals the argmax of the same processed logits `sample_logits` would use
+     (penalties included).
+   * **Temperature above 0:** a draft is accepted with probability p(draft) under the same processed distribution
+     (temperature, top-k, top-p). On a rejection the replacement is sampled from p with the draft's token removed. This
+     is exact speculative sampling for a deterministic draft.
+4. Roll back the rows after the last kept one.
+
+The loop yields tokens one at a time and checks after each yield:
+
+* **Cancel:** on a cancel the round ends early.
+* **Tool-exact lift:** a lifted miss budget also ends the round early. Rows the verify computed after the opener
+  under budget 0 are never emitted, so `CACHALOT_DECODE_TOOL_EXACT` keeps its meaning.
+
+**The exact path stays plain.** While the miss budget is None (a tool-call block, or `CACHALOT_DECODE_MISS_BUDGET=off`), the
+loop takes plain steps, because there every verified row reads its misses (the 18.56 closure). `exact_path_plain = False`
+lifts this for the exactness checks (F3, F7).
+
+Stop, length and cancel leave the same state as the plain loop: the stop token is not fed, the last emitted token is.
+
+The draft's window sees every kept position:
+* the prompt rows of each prefill call;
+* the rows `finish_decoder` runs (DI-1), which now capture the main hidden state;
+* the kept rows of each verify.
+
+The window is reset only when a request reuses nothing from the prefix cache.
+
+**Predictions (each with its falsifier).**
+
+| id | quantity | prediction | falsified if |
+|---|---|---|---|
+| F1 | stand-in runtime (`test_verify_forward.StandIn`, real `verify_rows` and `rollback`), greedy, an oracle draft wrong at every index, depths 1-5, stops and length limits inside a round | emitted tokens and final state identical to the plain loop | any difference |
+| F2 | stand-in, temperature 0.8, top-p 0.9 | the first emitted token's frequencies over 4,000 trials match the processed target distribution (chi-square p > 0.001) | p ≤ 0.001 |
+| F3 | 1017, budget None, greedy, `row_exact`, 4 prompts x 48 tokens | token streams identical to plain decode | any divergence |
+| P8 | W1 decode, `serve.sh` defaults, d 3, temperature 0.6, live A/B against the knob off | 1.35-1.6x tokens a second | under 1.15x |
+| F4 | W6 decode (22-27k context) | 1.1-1.3x | under 1.0x |
+| F5 | live acceptance at d 3, temperature 0.6 | 2.4-2.9 tokens a round (S1d 2.65 on 512-token prompts) | under 2.0 |
+| F6 | wired memory with the knob on, against off | +4.0-4.6 GiB (draft dense ~0.67 GiB, packed experts 3.56 GiB) | over +5.5 GiB |
+| F7 | Pareto gate, version 2 default against `row_exact` on the teacher-forced texts | inside the noise band on NLL and KL | outside it |
+
+**Prices and limits known before the build.**
+* **Load time:** draft loading takes ~51 s at every server start with the knob on, against an S1e warm block of 23.5 ms.
+* **Traces:** the token trace and the routing tracer see only the plain steps of a speculative reply.
+* **Default:** stays off; turning it on is Hamed's call after F7 and P8.
+
 ## 5-8. Explanation, generalization, bottleneck after, kind
 
 After S1e.

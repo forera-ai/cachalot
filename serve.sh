@@ -67,6 +67,9 @@ export CACHALOT_DECODE_MISS_BUDGET=${CACHALOT_DECODE_MISS_BUDGET-0}
 # wrote 0 of 24 non-JSON arguments against 2 of 24, at no cost with the experts resident and about 3 s a call on a cold cache.
 # CACHALOT_DECODE_TOOL_EXACT=0 (or empty) keeps budget 0 inside tool calls too.
 export CACHALOT_DECODE_TOOL_EXACT=${CACHALOT_DECODE_TOOL_EXACT-1}
+# DSpark speculative decoding (0.95.0, off; under test, docs/D2-BUDGET0-RECORD.md S1f): CACHALOT_DSPARK_DEPTH=3 ./serve.sh drafts three
+# tokens a round and verifies them in one forward. About 1 minute and 4.2 GiB more at load; changes outputs in their last bits
+# (CACHALOT_DSPARK_ROW_EXACT=1: a row-exact verify). Tool-call blocks decode plain.
 # Small images are upscaled to about 900 x 900 pixels before the vision tower (Hamed's default since 0.80.0, HANDOFF 18.263-18.266): a
 # 492-pixel screenshot gets 486 image tokens instead of 198; Hermes's vision_analyze detours fell from 17 to 10 of 20 on replay and a
 # live session read two small screenshots exactly. Images at or above 810,000 pixels are unchanged; about 288 more prompt tokens a small

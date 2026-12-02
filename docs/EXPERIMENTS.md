@@ -1,8 +1,8 @@
 # Experiment index (charter section 7.2 and section 10)
 
-Written 2026-10-09 against runtime 0.85.6; regenerate with `benchmarks/experiment_index.py`. The charter asks for "a file of experiment records whose predictions were written before the build". The records themselves live in `docs/HANDOFF.md` section 18 (each with Baseline, Prediction, Method, Result, Explanation, Limits, Kind); this file is the index: where each record is, whether it carries a written prediction, and what kind of result it is, as its own **Kind** line says. It does not restate results. Sections before 18.75 predate the record format and are not listed; sections without a **Kind** line are listed as unlabelled and have no claim made for them here.
+Written 2026-10-09 against runtime 0.95.0; regenerate with `benchmarks/experiment_index.py`. The charter asks for "a file of experiment records whose predictions were written before the build". The records themselves live in `docs/HANDOFF.md` section 18 (each with Baseline, Prediction, Method, Result, Explanation, Limits, Kind); this file is the index: where each record is, whether it carries a written prediction, and what kind of result it is, as its own **Kind** line says. It does not restate results. Sections before 18.75 predate the record format and are not listed; sections without a **Kind** line are listed as unlabelled and have no claim made for them here.
 
-Counts of the 208 sections listed (18.75-18.282): 106 research, 33 measurement, 27 unlabelled, 20 planning, 20 engineering, 2 pricing.
+Counts of the 222 sections listed (18.75-18.296): 106 research, 41 unlabelled, 33 measurement, 20 planning, 20 engineering, 2 pricing.
 
 Research means predicted, measured and explained (charter section 8.1 rule 6); a falsified prediction is still research and is marked so in its Kind line. Engineering means it works without a written prediction, or an instrument was built.
 
@@ -10,6 +10,20 @@ Research means predicted, measured and explained (charter section 8.1 rule 6); a
 
 | section | title | prediction written | kind (as recorded) |
 |---|---|:---:|---|
+| §18.296 | S1f built: DSpark speculation in the server, off by default (0.95.0) — 2026-12-01 | no | not labelled |
+| §18.295 | S1e: the verify on 1017 (0.94.2) — 2026-12-01 | no | not labelled |
+| §18.294 | The S1e instrument (0.94.1) — 2026-11-29 | no | not labelled |
+| §18.293 | The verify forward, version 2: every layer multi-row (0.94.0) — 2026-11-29 | no | not labelled |
+| §18.292 | The verify forward, version 2: the reuse layers multi-row (0.93.0) — 2026-11-29 | no | not labelled |
+| §18.291 | The verify forward, version 1 (0.92.0) — 2026-11-29 | no | not labelled |
+| §18.290 | S1d: DSpark acceptance on 1017 under budget 0 (0.91.1) — 2026-11-29 | no | not labelled |
+| §18.289 | MLX multi-row allowed; rows kernels for the verify's glue (0.91.0) — 2026-11-29 | no | not labelled |
+| §18.288 | S1b part 2: head, glue and routed experts at R rows, streamed (0.90.0) — 2026-11-29 | no | not labelled |
+| §18.287 | F1 on the real model: bit-identical, not faster; S1b re-priced with streamed weights (0.89.0) — 2026-11-29 | no | not labelled |
+| §18.286 | S1b part 1: the trunk projections at R rows; a faster one-row FP8 GEMV found on the way (0.88.0) — 2026-11-29 | no | not labelled |
+| §18.285 | S1c: rollback after a speculative verify, exact on a stand-in runtime (0.87.0) — 2026-11-29 | no | not labelled |
+| §18.284 | S1a: a multi-row in-place sparse-attention kernel, bit-identical row by row (0.86.0) — 2026-11-29 | no | not labelled |
+| §18.283 | Research sweep: D2 reopened under budget 0; Rapid-MLX's DeepSeek decode on our chip (0.85.7) — 2026-11-29 | no | not labelled |
 | §18.282 | The live GLM Hermes session on 0.85.5: the 512 band was not exercised, the machine was under memory pressure (0.85.6) | no | Measurement of a live session (no prediction written for it); the threshold's check is not done. No code or default changed. |
 | §18.281 | The GLM bank copied back to the internal drive (0.85.5) | no | Measurement of the machine's state (a copy and its byte compare; nothing run on the model). No code or default changed. |
 | §18.280 | The internal GLM bank deleted again; what GLM serves from now (0.85.4) | no | Measurement of the machine's state (files, markers, free space; no prediction, nothing run on the model) and documentation. No code or default changed. |

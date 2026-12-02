@@ -502,6 +502,9 @@ class Engine:
                             self.replies_spliced - spliced_before,
                             self._expert_counts(), decode_start, energy=energy,
                         )
+                        spec = getattr(self.model.runtime, "speculator", None)
+                        if spec is not None:
+                            print(f"[spec] {spec.stats.line()}", flush=True)
                         yield Delta(
                             content=tail.content,
                             reasoning=tail.reasoning,
@@ -565,6 +568,12 @@ class Engine:
             s["energy"] = self.energy.stats()
         if self.token_trace is not None:
             s["token_trace"] = self.token_trace.stats()
+        spec = getattr(self.model.runtime, "speculator", None)
+        if spec is not None:
+            total = type(spec.total)()
+            total.add(spec.total)
+            total.add(spec.stats)
+            s["speculation"] = {"depth": spec.depth, "row_exact": spec.row_exact, **total.as_dict()}
         return s
 
 

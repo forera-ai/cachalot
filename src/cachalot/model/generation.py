@@ -69,6 +69,101 @@ def load_official_encoding(
     return module
 
 
+def shape_logits(
+    logits: mx.array,
+    *,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    recent: list[int] | None = None,
+    frequency_penalty: float = 0.0,
+    presence_penalty: float = 0.0,
+    no_repeat_ngram_size: int = 0,
+) -> mx.array:
+    """
+    The logits `sample_logits` draws from, as fp32: the penalties applied, then (temperature above 0) divided by the
+    temperature with the top-k / top-p tail at -inf. At temperature 0 the penalized logits, whose argmax is the token.
+
+    Split out of `sample_logits` (0.95.0, unchanged ops) so the speculative loop (`cachalot.model.speculation`) accepts or
+    replaces a drafted token against exactly the distribution plain decode samples from: softmax of the result.
+    """
+    if logits.ndim != 1:
+        raise ValueError(
+            "sample_logits expects 1D vocabulary logits; "
+            f"got shape {logits.shape}"
+        )
+
+    logits_f32 = logits.astype(
+        mx.float32
+    )
+
+    # Penalties apply to the raw logits, before temperature and before the
+    # greedy shortcut. Applying them after the division would make their
+    # strength depend on the temperature, and applying them after the
+    # temperature-0 return would leave greedy decoding -- the setting most
+    # prone to looping -- with no protection at all.
+    if recent and (frequency_penalty or presence_penalty):
+        counts: dict[int, int] = {}
+        for token in recent:
+            counts[token] = counts.get(token, 0) + 1
+        ids = mx.array(list(counts.keys()), dtype=mx.int32)
+        occurrences = mx.array(list(counts.values()), dtype=mx.float32)
+        adjustment = (
+            occurrences * float(frequency_penalty)
+            + float(presence_penalty)
+        )
+        logits_f32 = logits_f32.at[ids].add(-adjustment)
+
+    if recent and no_repeat_ngram_size and no_repeat_ngram_size > 1:
+        size = int(no_repeat_ngram_size)
+        prefix = tuple(recent[-(size - 1):])
+        if len(prefix) == size - 1:
+            banned = {
+                recent[i + size - 1]
+                for i in range(len(recent) - size + 1)
+                if tuple(recent[i : i + size - 1]) == prefix
+            }
+            if banned:
+                logits_f32 = logits_f32.at[
+                    mx.array(sorted(banned), dtype=mx.int32)
+                ].add(-mx.inf)
+
+    if temperature == 0:
+        return logits_f32
+
+    temperature = max(
+        float(temperature),
+        1e-5,
+    )
+
+    scaled = logits_f32 / temperature
+
+    if top_k and top_k > 0 and top_k < scaled.shape[0]:
+        kth = mx.sort(scaled)[-int(top_k)]
+        scaled = mx.where(
+            scaled < kth,
+            mx.array(-mx.inf, dtype=mx.float32),
+            scaled,
+        )
+
+    if top_p is not None and 0.0 < top_p < 1.0:
+        order = mx.argsort(-scaled)
+        sorted_logits = scaled[order]
+        probs = mx.softmax(sorted_logits)
+        cumulative = mx.cumsum(probs)
+        # Keep the smallest set whose mass reaches top_p (always keep the top token).
+        keep_sorted = (cumulative - probs) < top_p
+        keep = mx.zeros_like(keep_sorted)
+        keep = keep.at[order].add(keep_sorted)
+        scaled = mx.where(
+            keep,
+            scaled,
+            mx.array(-mx.inf, dtype=mx.float32),
+        )
+
+    return scaled
+
+
 def sample_logits(
     logits: mx.array,
     *,
@@ -130,91 +225,31 @@ def sample_logits(
     All three are off by default and the official path is then bit-for-bit
     unchanged.
     """
-    if logits.ndim != 1:
-        raise ValueError(
-            "sample_logits expects 1D vocabulary logits; "
-            f"got shape {logits.shape}"
-        )
-
-    logits_f32 = logits.astype(
-        mx.float32
+    shaped = shape_logits(
+        logits,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        recent=recent,
+        frequency_penalty=frequency_penalty,
+        presence_penalty=presence_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
     )
-
-    # Penalties apply to the raw logits, before temperature and before the
-    # greedy shortcut. Applying them after the division would make their
-    # strength depend on the temperature, and applying them after the
-    # temperature-0 return would leave greedy decoding -- the setting most
-    # prone to looping -- with no protection at all.
-    if recent and (frequency_penalty or presence_penalty):
-        counts: dict[int, int] = {}
-        for token in recent:
-            counts[token] = counts.get(token, 0) + 1
-        ids = mx.array(list(counts.keys()), dtype=mx.int32)
-        occurrences = mx.array(list(counts.values()), dtype=mx.float32)
-        adjustment = (
-            occurrences * float(frequency_penalty)
-            + float(presence_penalty)
-        )
-        logits_f32 = logits_f32.at[ids].add(-adjustment)
-
-    if recent and no_repeat_ngram_size and no_repeat_ngram_size > 1:
-        size = int(no_repeat_ngram_size)
-        prefix = tuple(recent[-(size - 1):])
-        if len(prefix) == size - 1:
-            banned = {
-                recent[i + size - 1]
-                for i in range(len(recent) - size + 1)
-                if tuple(recent[i : i + size - 1]) == prefix
-            }
-            if banned:
-                logits_f32 = logits_f32.at[
-                    mx.array(sorted(banned), dtype=mx.int32)
-                ].add(-mx.inf)
 
     if temperature == 0:
         return int(
             mx.argmax(
-                logits_f32
+                shaped
             ).item()
         )
 
-    temperature = max(
-        float(temperature),
-        1e-5,
-    )
-
-    scaled = logits_f32 / temperature
-
-    if top_k and top_k > 0 and top_k < scaled.shape[0]:
-        kth = mx.sort(scaled)[-int(top_k)]
-        scaled = mx.where(
-            scaled < kth,
-            mx.array(-mx.inf, dtype=mx.float32),
-            scaled,
-        )
-
-    if top_p is not None and 0.0 < top_p < 1.0:
-        order = mx.argsort(-scaled)
-        sorted_logits = scaled[order]
-        probs = mx.softmax(sorted_logits)
-        cumulative = mx.cumsum(probs)
-        # Keep the smallest set whose mass reaches top_p (always keep the top token).
-        keep_sorted = (cumulative - probs) < top_p
-        keep = mx.zeros_like(keep_sorted)
-        keep = keep.at[order].add(keep_sorted)
-        scaled = mx.where(
-            keep,
-            scaled,
-            mx.array(-mx.inf, dtype=mx.float32),
-        )
-
     noise = mx.random.gumbel(
-        shape=scaled.shape,
+        shape=shaped.shape,
         dtype=mx.float32,
     )
 
     sampled = mx.argmax(
-        scaled
+        shaped
         + noise
     )
 
@@ -361,6 +396,7 @@ def prepare_prompt(
     images=None,
     cancel: threading.Event | None = None,
     boundaries=(),
+    on_result=None,
 ) -> tuple[DecodeResult | None, int]:
     """
     Bring the runtime to the state "prompt consumed" and return the logits
@@ -377,8 +413,12 @@ def prepare_prompt(
     boundaries: prompt positions to snapshot at on the way, such as where
     the system prompt ends, so a new conversation that shares only the
     system prompt reuses all of it rather than the last chunk multiple.
+
+    on_result: called with every DecodeResult a prefill call or `finish_decoder`
+    returns, in order (the speculative loop reads their main hidden rows).
     """
     reused = 0
+    seen = on_result if on_result is not None else (lambda _result: None)
     snap = None
     span_keys = images.keys if images is not None else ()
     if images is not None and list(images.tokens) != list(prompt_tokens):
@@ -433,7 +473,7 @@ def prepare_prompt(
                 # Encoder-only mode (DI-1) takes the requested boundaries only: the
                 # decoder half is finished here, once, so the snapshot is complete.
                 if encoder_only:
-                    runtime.finish_decoder()
+                    seen(runtime.finish_decoder())
                 runtime.prefix_cache.add(
                     runtime.snapshot(logits=None),
                     boundary=a in boundaries,
@@ -463,6 +503,7 @@ def prepare_prompt(
                 result = runtime.finish_decoder()
             else:
                 result = runtime.prefill_tokens(chunk)
+            seen(result)
     else:
         result = DecodeResult(
             logits=snap.logits,
@@ -512,6 +553,10 @@ def stream_tokens(
     if params.seed is not None:
         mx.random.seed(int(params.seed))
 
+    # DSpark speculation (CACHALOT_DSPARK_DEPTH, cachalot.model.speculation): set on the runtime at load, off by default
+    speculator = getattr(runtime, "speculator", None)
+    observed: list = []
+
     t0 = perf_counter()
     result, reused = prepare_prompt(
         runtime,
@@ -522,6 +567,7 @@ def stream_tokens(
         images=images,
         cancel=cancel,
         boundaries=boundaries,
+        on_result=(lambda r: observed.append(speculator.tail(r))) if speculator is not None else None,
     )
     prefill_seconds = perf_counter() - t0
 
@@ -546,8 +592,6 @@ def stream_tokens(
     eos_id = runtime.tokenizer.eos_token_id
     stop_ids = set(params.stop_token_ids) | {eos_id}
 
-    finish_reason = "length"
-    generated = 0
     t1 = perf_counter()
 
     # Penalties count over the reply only, not the prompt: penalizing what the
@@ -560,6 +604,40 @@ def stream_tokens(
     )
     window = max(1, int(params.penalty_window))
 
+    if speculator is not None:
+        speculator.begin_request(reused, observed)
+        loop = speculator.decode(runtime, result, params, stop_ids=stop_ids, cancel=cancel)
+        while True:
+            try:
+                token = next(loop)
+            except StopIteration as done:
+                finish_reason, result, generated = done.value
+                break
+            yield GenerationEvent(kind="token", token=token)
+    else:
+        result, finish_reason, generated = yield from _plain_tokens(
+            runtime, result, params, stop_ids, cancel, history, penalties_on, window)
+
+    if use_prefix_cache and generated:
+        # State now covers prompt + reply; the next turn usually extends it.
+        runtime.prefix_cache.add(
+            runtime.snapshot(logits=result.logits)
+        )
+
+    yield GenerationEvent(
+        kind="done",
+        finish_reason=finish_reason,
+        prompt_tokens=len(prompt_tokens),
+        reused_prefix_tokens=reused,
+        prefill_seconds=prefill_seconds,
+        decode_seconds=perf_counter() - t1,
+    )
+
+
+def _plain_tokens(runtime, result, params, stop_ids, cancel, history, penalties_on, window):
+    """The plain autoregressive loop of stream_tokens: one decode_token a token. Returns (result, finish_reason, generated)."""
+    finish_reason = "length"
+    generated = 0
     for _ in range(params.max_new_tokens):
         if cancel is not None and cancel.is_set():
             finish_reason = "cancel"
@@ -588,20 +666,7 @@ def stream_tokens(
         # Feed the sampled token back; its logits predict the next one.
         result = runtime.decode_token(next_token)
 
-    if use_prefix_cache and generated:
-        # State now covers prompt + reply; the next turn usually extends it.
-        runtime.prefix_cache.add(
-            runtime.snapshot(logits=result.logits)
-        )
-
-    yield GenerationEvent(
-        kind="done",
-        finish_reason=finish_reason,
-        prompt_tokens=len(prompt_tokens),
-        reused_prefix_tokens=reused,
-        prefill_seconds=prefill_seconds,
-        decode_seconds=perf_counter() - t1,
-    )
+    return result, finish_reason, generated
 
 
 def generate_messages(

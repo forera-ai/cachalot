@@ -270,6 +270,13 @@ def cmd_serve(args) -> None:
                           file=sys.stderr, flush=True)
     else:
         model = _load_model(args)
+        from cachalot.model import speculation
+
+        depth = speculation.depth_from_env()
+        if depth:
+            # S1f (docs/D2-BUDGET0-RECORD.md), default off: DSpark draft + one verify forward a round; changes outputs
+            speculation.attach(model.runtime, depth, row_exact=speculation.row_exact_from_env(),
+                               log=lambda msg: print(msg, file=sys.stderr, flush=True))
         if args.snapshot_dir:
             _attach_snapshot_store(model.runtime, args.snapshot_dir)
         engine = Engine(model, model_id=args.model_id)

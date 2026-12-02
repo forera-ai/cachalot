@@ -1,11 +1,12 @@
-# Next-session prompt — **v341**, written 2026-12-01
+# Next-session prompt — **v342**, written 2026-12-01
 
 **This is the file to paste.** `docs/NEXT-SESSION-PROMPT.md` is always current; superseded ones live in
 `docs/next-session-prompts/`.
 
 | version | written | produced by | what changed |
 |---|---|---|---|
-| **v341** | 2026-12-01 | Hamed: "You start it" | **0.94.2: S1e on 1017: verify 91.5-171.0 ms at K 1-5 against 90.1-412.5 for K tokens (512), 78.5-154.3 against 76.6-384.5 (25k); v1 and row_exact bit-identical; P9 exact on the real runtime; P7 drops equal; warm draft 23.5 ms. D2 ~1.40x short, ~1.2x at 25k (derived). P3 missed high (m 18.4), P4/P7/P9 held.** §18.295 |
+| **v342** | 2026-12-01 | Hamed: "Yes, start S1f" | **0.95.0: `CACHALOT_DSPARK_DEPTH` (off): DSpark speculation in `stream_tokens` (draft, d + 1-row verify, greedy or speculative-sampling acceptance, rollback; cancel and a lifted budget end a round; the exact path stays plain). Stand-in: identical to the plain loop (F1), temperature exact (F2), 65 cases. `s1f_spec.py` and Pareto F7 arms written, not run (a 35 GiB `llama-server` held the memory).** §18.296 |
+| v341 | 2026-12-01 | Hamed: "You start it" | **0.94.2: S1e on 1017: verify 91.5-171.0 ms at K 1-5 against 90.1-412.5 for K tokens (512), 78.5-154.3 against 76.6-384.5 (25k); v1 and row_exact bit-identical; P9 exact on the real runtime; P7 drops equal; warm draft 23.5 ms. D2 ~1.40x short, ~1.2x at 25k (derived). P3 missed high (m 18.4), P4/P7/P9 held.** §18.295 |
 | v340 | 2026-11-29 | Hamed: "Yes, write it" | **0.94.1: `benchmarks/s1e_verify.py` written and tested on the stand-in (exactness at budget None, P9 rollback, K 1-5 timing at budget 0 with drops and overlap, draft timing, fit and D2 price); not run. Estimate ~8-12 min at 16 GiB, ~45 GiB available.** §18.294 |
 | v339 | 2026-11-29 | Hamed: "Source layers first" | **0.94.0: the verify runs every layer and the head multi-row (source: compressor, indexer and cache write per row inside; index-only source; sliding 0/1); `row_exact` bit-identical to the shipped one-row blocks including per-row state (53 + 24 cases). Synthetic assembled ~12.5-18 ms a verified row with host time; D2 ~1.37-1.60x at d 3-4.** §18.293 |
 | v338 | 2026-11-29 | Hamed: "Yes, build V2" | **0.93.0: verify forward version 2: the 30 reuse layers run all rows in one call (`verify_rows_blocks`, `verify_rows(..., multi_row=True)`); `row_exact` bit-identical to the shipped block at DeepSeek's shapes (31 + 23 cases); an extra row 0.23-0.35 ms a reuse layer against 1.18-1.28 (synthetic). Store `same_layer_same_walk` holds one walk during a verify; one P7 expiry case open in the row-by-row layers.** §18.292 |
@@ -302,6 +303,26 @@
 | v47 | 2026-09-25 | Hamed asked for the v44-v46 levers planned, built, measured and documented | **0.18.0: GLM prefill 60 to 90 tok/s, bit-identical (a store path that never evicts, plus the next layer read early), GLM's missing MLX buffer-cache cap added, GLM disk snapshots (a restart reuses the system block). DeepSeek: an `iostat` trace shows prefill is not read-bound on either drive; the lookahead A/B drowned in a 124-to-200 s drift across back-to-back prefills.** §17.1, §15.13 |
 | v46 | 2026-09-25 | Hamed asked for GLM-5.3-Flash on Cachalot | 0.17.0: GLM through `serve-glm.sh` / `chat-glm.sh`. §17 |
 | v45 | 2026-09-24 | same as v47, one day earlier | 0.16.0: disk snapshot store by last use; lookahead and local compression closed. §15.12 |
+
+## First jobs (v342): run S1f on the model (needs memory and Hamed's go)
+
+Read HANDOFF 18.296, the record's S1f section (F1-F7, P8), `src/cachalot/model/speculation.py`, `benchmarks/s1f_spec.py`, `benchmarks/pareto_arms.s1f.json`.
+
+**New in 0.95.0:** speculation is built behind `CACHALOT_DSPARK_DEPTH` (off). On the stand-in it equals the plain loop, and its temperature acceptance follows the target.
+
+**First (MODEL, with Hamed's go and ~45 GiB available; check `llama-server` or other large processes first and never stop Hamed's):**
+1. `benchmarks/settle.sh --budget-gib 16`, then the command in the `s1f_spec.py` docstring (~15 min). Score:
+   * F3: exact-path token streams identical;
+   * P8 and F5: W1 ratio and tokens a round at 0.6;
+   * F4: the 25k ratio;
+   * F6: the memory delta.
+2. The F7 gate: `pareto.py sweep benchmarks/pareto_arms.s1f.json` (~40 min), then `report`. Is version 2 inside `noise-chunk96`'s band against `verify4-exact`?
+
+Fill the record, LEDGER and HANDOFF.
+
+**Then (Hamed):** a live A/B through `serve.sh` at 48 GiB (`CACHALOT_DSPARK_DEPTH=3 ./serve.sh` against `./serve.sh`). Whether the default changes is his call.
+
+**Rules kept:** v339's.
 
 ## First jobs (v341): S1f, speculation in the server (needs Hamed's go)
 

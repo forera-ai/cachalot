@@ -271,6 +271,7 @@ available; `docs/APPLE-FM-AUXILIARY.md` lists every variable and what was measur
 | `CACHALOT_FP8_GEMV_DECODE` | 1 | On by default since 0.66.0 (`0` restores the table lookup): decodes the FP8 GEMV's E4M3 weight bytes arithmetically instead of through a 256-entry table (and runs `wo_b`/`wq_b` at threadgroup 64). Bit-identical output; 0.047 ms a layer faster on those two projections in a microbenchmark. Hamed turned it on 2026-10-15 on bit-identity; the token effect is below drift (no server A/B). |
 | `CACHALOT_DARWIN_ROLE` | 1 | `serve` and `chat` ask macOS to schedule them like the focused app (Darwin role UI_FOCAL). With the display on, window compositing sometimes doubles the non-read part of a decode token; this won every such pair measured by 6-40 % and is a null otherwise. `0` leaves the default role. |
 | `MLX_METAL_FAST_SYNCH` | 1 (`serve`, `chat`) | MLX waits on a shared-memory counter instead of an `MTLSharedEvent` for GPU completion. Bit-identical output; +8 to +25 % decode when window compositing slows the machine, a null otherwise. `0` restores MLX's default. |
+| `CACHALOT_DSPARK_DEPTH` | 0 (off) | DeepSeek speculative decoding (0.95.0, under test): 1-5 drafted tokens a round from the checkpoint's DSpark draft, checked in one verify forward of depth + 1 rows. Changes outputs in their last bits (the verify's multi-row experts); `CACHALOT_DSPARK_ROW_EXACT=1` makes the verify row-exact. Load costs ~1 minute and ~4.2 GiB outside the expert budget. Tool-call blocks and the exact path decode plain. `docs/D2-BUDGET0-RECORD.md` S1f. |
 | `CACHALOT_VISION_ABLATE` | empty | Debug only: `delims`, `engram_mask` and/or `bias_vl` undo one of the vision fixes, for `benchmarks/vision_ablation.sh`. Answers are not the shipped model's while set. |
 
 **Memory budget guidance.** More resident experts is the only software lever that materially cuts SSD bytes:
@@ -305,6 +306,8 @@ frequency penalty. Launch it with `./chat.sh`.
 The same configuration as a benchmark, with a colder working set than a conversation builds: **170 ms per
 token (5.90 tok/s)** at an 83.5 % hit rate, reading 627 MiB per token, drive busy 55 % of decode,
 reproducible to ±0.3 %.
+
+**0.95.0 (2026-12-01): speculative decoding in the server, off by default.** `CACHALOT_DSPARK_DEPTH=3` drafts three tokens a round with the checkpoint's DSpark head and checks them in one forward of four rows, accepting the longest correct prefix (greedy) or by speculative sampling (temperature above 0). On a stand-in runtime with the real verify and rollback, it emits exactly the plain loop's tokens and leaves its state, with stops, length limits and cancels inside a round. Not yet measured on the model; the derived gain is ~1.4x on short contexts (HANDOFF 18.296).
 
 **0.94.2 (2026-12-01): S1e measured on 1017.** A five-row verify costs 171 ms against 412 ms for five tokens (154 against 385 at 25k), bit-identical in its row-exact mode, with the same expert drops and an exact rollback; the warm draft is 23.5 ms a block. Speculative decoding prices at ~1.40x short and ~1.2x at 25k (derived; HANDOFF 18.295).
 

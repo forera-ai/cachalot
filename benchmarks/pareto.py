@@ -19,6 +19,11 @@ token, and which arms sit on the Pareto frontier. An arm marked `"noise": true` 
 the reference (a different prefill chunk size): its differences define the rounding band, and an arm inside the band
 on NLL and KL is "inside noise". An arm whose log-probabilities equal the reference's bit for bit is "identical".
 
+Speculation arms (S1f, `docs/D2-BUDGET0-RECORD.md` F7, 0.95.0): `"verify_rows": K` teacher-forces K tokens at a time through
+the speculative verify (`verify_forward.verify_rows`; `"row_exact": true` for the row-exact verify), and `"dspark_depth": d`
+attaches the DSpark speculator (`speculation.attach`) so the task battery's greedy replies run through the speculation loop.
+`pareto_arms.s1f.json` is that configuration.
+
 Long-context mode (v270 job L, docs/V270-MAC-JOBS-RECORD.md): a base `"prefill"` of thousands of tokens is made in calls of
 `"prefill_chunk"` (default the whole prefill), an arm with `"encoder_only": true` makes every call encoder-only and then runs
 `finish_decoder()` (the `CACHALOT_PREFILL_ENCODER_ONLY` path, which a single 384-token call never reaches), and a base `"battery": false`
@@ -291,11 +296,18 @@ def _load_texts(specs: list[dict]) -> list[tuple[str, str]]:
 
 
 def teacher_forced(model, texts: list[tuple[str, str]], *, prefill: int, decode: int, prefill_chunk: int | None,
-                   ref_ids: np.ndarray | None, encoder_only: bool = False) -> dict:
+                   ref_ids: np.ndarray | None, encoder_only: bool = False, verify_rows: int = 0,
+                   row_exact: bool = False) -> dict:
     """Prefill each text's first `prefill` tokens, then teacher-force the next `decode` tokens one decode step at a
     time. With `ref_ids` ([positions, TOP_K]) the arm's log-probabilities are read at those ids, else at its own
-    top-K. With `encoder_only` every prefill call is encoder-only and the decoder half runs once at the end (DI-1)."""
+    top-K. With `encoder_only` every prefill call is encoder-only and the decoder half runs once at the end (DI-1).
+    With `verify_rows` K (S1f, F7) the tokens are fed K at a time through the speculative verify
+    (`verify_forward.verify_rows`, version 2 or `row_exact`), every row kept: each position's log-probabilities are the
+    verify row's, and its ms and misses are the block's divided by K."""
     import mlx.core as mx
+
+    if verify_rows:
+        from cachalot.model.verify_forward import verify_rows as verify
 
     rt = model.runtime
     cols: dict[str, list] = {k: [] for k in ("target_logp", "group", "ids", "logp", "top1", "ms", "misses")}
@@ -315,27 +327,38 @@ def teacher_forced(model, texts: list[tuple[str, str]], *, prefill: int, decode:
         if encoder_only:
             res = rt.finish_decoder()
         logits = res.logits
-        for i in range(prefill, prefill + decode):
-            lp = logits.astype(mx.float32)
-            lp = np.array(lp - mx.logsumexp(lp))
-            target = ids[i]
-            if ref_ids is None:
-                top = np.argpartition(-lp, TOP_K)[:TOP_K]
-                top = top[np.argsort(-lp[top])]
-            else:
-                top = ref_ids[pos]
-            cols["target_logp"].append(lp[target])
-            cols["group"].append(gi)
-            cols["ids"].append(top)
-            cols["logp"].append(lp[top])
-            cols["top1"].append(int(lp.argmax()))
+        i = prefill
+        while i < prefill + decode:
+            k = min(verify_rows, prefill + decode - i) if verify_rows else 1
             before = rt.expert_store.stats().cache_misses
             t0 = time.perf_counter()
-            logits = rt.decode_token(target).logits
-            mx.eval(logits)
-            cols["ms"].append(1000 * (time.perf_counter() - t0))
-            cols["misses"].append(rt.expert_store.stats().cache_misses - before)
-            pos += 1
+            if verify_rows:
+                rows = verify(rt, ids[i:i + k], checkpoint=False, row_exact=row_exact).logits
+            else:
+                rows = [rt.decode_token(ids[i]).logits]
+            mx.eval(*rows)
+            ms = 1000 * (time.perf_counter() - t0) / k
+            misses = (rt.expert_store.stats().cache_misses - before) / k
+            # rows[r] predicts position i + r + 1; `logits` predicts position i
+            for r, lg in enumerate([logits] + rows[:-1]):
+                lp = lg.astype(mx.float32)
+                lp = np.array(lp - mx.logsumexp(lp))
+                target = ids[i + r]
+                if ref_ids is None:
+                    top = np.argpartition(-lp, TOP_K)[:TOP_K]
+                    top = top[np.argsort(-lp[top])]
+                else:
+                    top = ref_ids[pos]
+                cols["target_logp"].append(lp[target])
+                cols["group"].append(gi)
+                cols["ids"].append(top)
+                cols["logp"].append(lp[top])
+                cols["top1"].append(int(lp.argmax()))
+                cols["ms"].append(ms)
+                cols["misses"].append(misses)
+                pos += 1
+            logits = rows[-1]
+            i += k
     return {k: np.array(v) for k, v in cols.items()}
 
 
@@ -381,9 +404,20 @@ def cmd_run(args) -> None:
                                   max_seq_len=int(base.get("max_seq_len", 4096)),
                                   expert_cache_budget_bytes=int(budget * 2**30)) as model:
         apply_decode_arm(model, arm)
+        if arm.get("dspark_depth"):
+            # S1f: the battery's greedy replies go through the speculation loop (teacher forcing does not use it)
+            from cachalot.model import speculation
+
+            speculation.attach(model.runtime, int(arm["dspark_depth"]), row_exact=bool(arm.get("row_exact", False)),
+                               log=lambda msg: print(msg, file=sys.stderr, flush=True))
+            model.runtime.speculator.exact_path_plain = False  # the gate's arms run exact; speculate there anyway
+            model.runtime.capture_main_hidden = False  # teacher forcing does not need it; back on for the battery
         tf = teacher_forced(model, texts, prefill=prefill, decode=decode,
                             prefill_chunk=arm.get("prefill_chunk", base.get("prefill_chunk")), ref_ids=ref_ids,
-                            encoder_only=bool(arm.get("encoder_only", False)))
+                            encoder_only=bool(arm.get("encoder_only", False)),
+                            verify_rows=int(arm.get("verify_rows", 0)), row_exact=bool(arm.get("row_exact", False)))
+        if arm.get("dspark_depth"):
+            model.runtime.capture_main_hidden = True
         tasks = json.loads(TASKS_FILE.read_text())["tasks"]
         battery = run_battery(model, tasks, args.quick) if base.get("battery", True) else []
     np.savez_compressed(out / f"{args.name}.npz", **tf)

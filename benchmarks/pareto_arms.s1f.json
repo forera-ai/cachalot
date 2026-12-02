@@ -1,0 +1,20 @@
+{
+ "about": "S1f F7 (docs/D2-BUDGET0-RECORD.md): does the default verify (version 2: MLX multi-row wo_a and routed experts, last-bit differences from sequential decode) stay inside the rounding band of the row-exact verify? Every arm runs the exact path (no miss budget), so only the verify's numerics differ. The reference is the row-exact 4-row verify with the speculator attached at depth 3 row-exact (its greedy battery equals plain decode). 'noise-chunk96' is the reference at another prefill chunk and sets the band. 'verify4-v2' is the default verify, and its battery runs through the depth-3 speculation loop with the default verify. 'plain' is ordinary decode, which should be identical to the reference.",
+ "base": {
+  "budget_gib": 16,
+  "max_seq_len": 4096,
+  "prefill": 384,
+  "decode": 192,
+  "env": {
+   "CACHALOT_MODEL_PATH": "/Volumes/X10Pro/Flash4-1/DeepSeek-V4.1-Flash-1017",
+   "CACHALOT_EXPERT_BANK": "/Users/hamedprooshani/DeepSeek-V4.1-Flash-1017-q2g128"
+  }
+ },
+ "reference": "verify4-exact",
+ "arms": [
+  {"name": "verify4-exact", "verify_rows": 4, "row_exact": true, "dspark_depth": 3},
+  {"name": "noise-chunk96", "noise": true, "prefill_chunk": 96, "verify_rows": 4, "row_exact": true, "dspark_depth": 3},
+  {"name": "verify4-v2", "verify_rows": 4, "dspark_depth": 3},
+  {"name": "plain"}
+ ]
+}
